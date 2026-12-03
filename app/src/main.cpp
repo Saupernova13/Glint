@@ -85,6 +85,19 @@ static void glfw_error_callback(int error, const char* description)
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
 }
 #endif
+// SUBOPTIMAL means "still works, could be better". Android reports it on every
+// frame whenever the display is rotated away from its natural orientation
+// (the swapchain is IDENTITY, the compositor rotates), so rebuilding on it
+// there would rebuild every frame and never present. Size changes are caught
+// by the frame loop's extent check instead.
+static bool swapchain_needs_rebuild(VkResult err)
+{
+#ifdef __ANDROID__
+    return err == VK_ERROR_OUT_OF_DATE_KHR;
+#else
+    return err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR;
+#endif
+}
 static void check_vk_result(VkResult err)
 {
     if (err == VK_SUCCESS)
@@ -300,7 +313,7 @@ static void FrameRender(ImGui_ImplVulkanH_Window* wd, ImDrawData* draw_data)
     VkSemaphore image_acquired_semaphore  = wd->FrameSemaphores[wd->SemaphoreIndex].ImageAcquiredSemaphore;
     VkSemaphore render_complete_semaphore = wd->FrameSemaphores[wd->SemaphoreIndex].RenderCompleteSemaphore;
     VkResult err = vkAcquireNextImageKHR(g_Device, wd->Swapchain, UINT64_MAX, image_acquired_semaphore, VK_NULL_HANDLE, &wd->FrameIndex);
-    if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
+    if (swapchain_needs_rebuild(err))
         g_SwapChainRebuild = true;
     if (err == VK_ERROR_OUT_OF_DATE_KHR)
         return;
@@ -373,7 +386,7 @@ static void FramePresent(ImGui_ImplVulkanH_Window* wd)
     info.pSwapchains = &wd->Swapchain;
     info.pImageIndices = &wd->FrameIndex;
     VkResult err = vkQueuePresentKHR(g_Queue, &info);
-    if (err == VK_ERROR_OUT_OF_DATE_KHR || err == VK_SUBOPTIMAL_KHR)
+    if (swapchain_needs_rebuild(err))
         g_SwapChainRebuild = true;
     if (err == VK_ERROR_OUT_OF_DATE_KHR)
         return;
