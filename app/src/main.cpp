@@ -14,7 +14,9 @@
 // Read comments in imgui_impl_vulkan.h.
 
 #include "imgui.h"
+#ifdef _WIN32
 #include "imgui_impl_glfw.h"
+#endif
 #include "imgui_impl_vulkan.h"
 #include "app.h"
 #include "decoder.h"
@@ -25,9 +27,19 @@
 #include <thread>
 #include <stdio.h>          // printf, fprintf
 #include <stdlib.h>         // abort
+#ifdef _WIN32
 #define GLFW_INCLUDE_NONE
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
+#else
+// Android: native_app_glue loop, Vulkan through an ANativeWindow, and the
+// jni bridge for the address dialog (see the top of app/android/jni).
+#include <android_native_app_glue.h>
+#include <android/configuration.h>
+#include <android/keycodes.h>
+#include <vulkan/vulkan_android.h>
+#include "android_platform.h"
+#endif
 
 // Volk headers
 #ifdef IMGUI_IMPL_VULKAN_USE_VOLK
@@ -62,10 +74,12 @@ static ImGui_ImplVulkanH_Window g_MainWindowData;
 static uint32_t                 g_MinImageCount = 2;
 static bool                     g_SwapChainRebuild = false;
 
+#ifdef _WIN32
 static void glfw_error_callback(int error, const char* description)
 {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
 }
+#endif
 static void check_vk_result(VkResult err)
 {
     if (err == VK_SUCCESS)
@@ -241,7 +255,13 @@ static void SetupVulkanWindow(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface
     // Select Present Mode
     // Mailbox shows a new picture at the next refresh without queueing behind older
     // ones (no tearing); FIFO when the driver doesn't offer it.
+#ifdef __ANDROID__
+    // FIFO on Android: the present call blocks on the display, which paces the
+    // loop and keeps the GPU from spinning on unused frames.
+    VkPresentModeKHR present_modes[] = { VK_PRESENT_MODE_FIFO_KHR };
+#else
     VkPresentModeKHR present_modes[] = { VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR };
+#endif
     wd->PresentMode = ImGui_ImplVulkanH_SelectPresentMode(g_PhysicalDevice, wd->Surface, &present_modes[0], IM_ARRAYSIZE(present_modes));
     if (wd->PresentMode == VK_PRESENT_MODE_MAILBOX_KHR) g_MinImageCount = 3;   // one shown, one waiting, one being drawn
     //printf("[vulkan] Selected PresentMode = %d\n", wd->PresentMode);
@@ -368,11 +388,13 @@ static void FramePresent(ImGui_ImplVulkanH_Window* wd)
 #include "settings.h"
 #include "glint/version.h"
 
+#ifndef __ANDROID__
 extern "C" {
 #include <libavcodec/bsf.h>
 #include <libavformat/avformat.h>
 #include <libavutil/pixdesc.h>
 }
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -1430,7 +1452,11 @@ static void enhance_record(VkCommandBuffer cmd, VideoTexture& tex)
         static int held_w = 0, held_h = 0, pending_w = 0, pending_h = 0;
         static double pending_since = 0.0;
         int qw = (want_w + 16) / 32 * 32, qh = (want_h + 16) / 32 * 32;
+#ifdef _WIN32
         double now = glfwGetTime();
+#else
+        double now = ImGui::GetTime();   // called inside a frame; monotonic like glfwGetTime
+#endif
         if (held_w == 0 || !g_enh.out.image) {
             held_w = qw; held_h = qh;
         } else if (qw != held_w || qh != held_h) {
@@ -1553,7 +1579,9 @@ static void present_picture(VideoTexture& tex, const glint::Picture& pic, glint:
 // only for frames that arrived late. Dark is the default theme.
 // ---------------------------------------------------------------------------
 
+#ifdef _WIN32
 static GLFWwindow* g_window = nullptr;
+#endif
 
 static inline ImVec2 operator+(const ImVec2& a, const ImVec2& b) { return ImVec2(a.x + b.x, a.y + b.y); }
 static inline ImVec2 operator-(const ImVec2& a, const ImVec2& b) { return ImVec2(a.x - b.x, a.y - b.y); }
@@ -3028,6 +3056,7 @@ static Shell g_shell;
 
 static void set_fullscreen(bool on)
 {
+#ifdef _WIN32
     if (!g_window || on == g_shell.fullscreen) return;
     if (on) {
         glfwGetWindowPos(g_window, &g_shell.windowed[0], &g_shell.windowed[1]);
@@ -3040,6 +3069,10 @@ static void set_fullscreen(bool on)
                              g_shell.windowed[2], g_shell.windowed[3], 0);
     }
     g_shell.fullscreen = on;
+#else
+    // Android is always "full screen"; the flag only drives the button's icon.
+    g_shell.fullscreen = on;
+#endif
 }
 
 static void connect_to(glint::App& app)
@@ -3146,6 +3179,39 @@ static void handle_shortcuts(glint::App& app)
 // Settings pages
 // ---------------------------------------------------------------------------
 
+#ifdef __ANDROID__
+// The activity, for the platform text dialog (set by android_main).
+static ANativeActivity* g_android_activity = nullptr;
+
+// Android text entry: Dear ImGui has no soft-keyboard backend, so address
+// fields are read-only look-alikes that open the platform dialog with the IME.
+// Returns true when the address changed.
+static bool android_edit_field(char* buf, size_t cap, float width, const char* title, const char* placeholder)
+{
+    using namespace ui;
+    ImGui::PushFont(F.mono);
+    float h = ImGui::GetFrameHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool tapped = ImGui::InvisibleButton("##edit_field", ImVec2(width, h));
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, p + ImVec2(width, h), ink(C.input), px(10));
+    dl->AddRect(p, p + ImVec2(width, h), ink(C.border), px(10));
+    const char* shown = buf[0] ? buf : placeholder;
+    dl->AddText(p + ImVec2(px(10), (h - ImGui::GetFontSize()) * 0.5f), ink(buf[0] ? C.text : C.faint), shown);
+    ImGui::PopFont();
+    bool edited = false;
+    if (tapped && g_android_activity) {
+        std::string out;
+        if (glint::android::edit_text(g_android_activity, title, buf, out) && !out.empty()) {
+            std::snprintf(buf, cap, "%s", out.c_str());
+            edited = true;
+        }
+    }
+    return edited;
+}
+#endif
+
 static void page_console(glint::App& app)
 {
     using namespace ui;
@@ -3161,7 +3227,11 @@ static void page_console(glint::App& app)
         float bw = button_width(icon::connect, action);
         float iw = std::max(px(300), g_card.inner_w - bw - px(10));   // full width on its own line
         row_begin("Address", "Host and port of the Glint payload, usually port 7231.", iw + px(10) + bw);
+#ifdef _WIN32
         bool enter = input("##url", g_shell.url, sizeof(g_shell.url), iw, true, ImGuiInputTextFlags_EnterReturnsTrue);
+#else
+        bool enter = android_edit_field(g_shell.url, sizeof(g_shell.url), iw, "Console address", "Tap to enter the address");
+#endif
         ImGui::SameLine(0, px(10));
         if (button("##connect", icon::connect, action, Kind::Primary, ImVec2(bw, 0)) || enter) connect_to(app);
         row_end();
@@ -4587,36 +4657,47 @@ static void draw_settings(glint::App& app)
     // Tabs: text on a hairline, no rounding. The active tab is full-strength
     // with a 2 px underline.
     static const char* tabs[PageCount] = {"Console", "Video", "Picture", "Audio", "Capture", "Help"};
+#ifdef __ANDROID__
+    // This build: no picture-enhancement or capture pages.
+    static const int tab_page[] = {PageConsole, PageVideo, PageAudio, PageHelp};
+    const int tab_count = 4;
+#else
+    static const int tab_page[] = {PageConsole, PageVideo, PagePicture, PageAudio, PageCapture, PageHelp};
+    const int tab_count = PageCount;
+#endif
     ImVec2 tp = origin + ImVec2(px(24), px(64));
     float th = px(44);
     sl->AddLine(ImVec2(origin.x, tp.y + th), ImVec2(origin.x + w, tp.y + th), ink(C.border));
     ImGui::PushFont(F.label);
     // Equal cells across the sheet's content width; the underline spans the
     // active cell and slides to the next one.
-    float cell = (w - px(48)) / PageCount;
+    float cell = (w - px(48)) / tab_count;
     float tab_x[PageCount], tab_w[PageCount];
-    for (int i = 0; i < PageCount; i++) {
+    int tab_slot = 0;
+    for (int i = 0; i < tab_count; i++) {
         tab_x[i] = tp.x + i * cell;
         tab_w[i] = cell;
+        if (tab_page[i] == g_shell.page) tab_slot = i;
     }
-    float ux = anim(ImGui::GetID("##tabx"), tab_x[g_shell.page], 18.0f);
+    float ux = anim(ImGui::GetID("##tabx"), tab_x[tab_slot], 18.0f);
     sl->AddRectFilled(ImVec2(ux, tp.y + th - px(2)), ImVec2(ux + cell, tp.y + th), ink(C.text));
-    for (int i = 0; i < PageCount; i++) {
+    for (int i = 0; i < tab_count; i++) {
+        int page = tab_page[i];
         ImVec2 cp(tab_x[i], tp.y);
         ImGui::SetCursorScreenPos(cp);
         ImGui::PushID(i);
-        if (ImGui::InvisibleButton("##tab", ImVec2(tab_w[i], th)) && g_shell.page != i) {
-            g_shell.page = i;
+        if (ImGui::InvisibleButton("##tab", ImVec2(tab_w[i], th)) && g_shell.page != page) {
+            g_shell.page = page;
             g_shell.page_shown_at = ImGui::GetTime();
         }
         bool hovered = ImGui::IsItemHovered();
         if (hovered) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         float hv = anim(ImGui::GetItemID(), hovered ? 1.0f : 0.0f);
         ImGui::PopID();
-        bool active = g_shell.page == i;
-        ImVec2 ts = ImGui::CalcTextSize(tabs[i]);
+        bool active = g_shell.page == page;
+        ImVec2 ts = ImGui::CalcTextSize(tabs[page]);
         sl->AddText(cp + ImVec2((tab_w[i] - ts.x) * 0.5f, (th - ts.y) * 0.5f - px(1)),
-                    ink(active ? C.text : mix(C.muted, C.text, hv)), tabs[i]);
+                    ink(active ? C.text : mix(C.muted, C.text, hv)), tabs[page]);
     }
     ImGui::PopFont();
 
@@ -5017,6 +5098,7 @@ static void draw_empty_state(glint::App& app, ImVec2 center)
         ImGui::TextUnformatted("Console address");
         ImGui::PopFont();
         float bw = button_width(nullptr, "Connect", 18.0f);
+#ifdef _WIN32
         ImGui::PushFont(F.mono);
         bool enter = input("##url_empty", g_shell.url, sizeof(g_shell.url), w - bw - px(8), true,
                            ImGuiInputTextFlags_EnterReturnsTrue);
@@ -5024,6 +5106,20 @@ static void draw_empty_state(glint::App& app, ImVec2 center)
         ImGui::SameLine(0, px(8));
         if (button("##connect_empty", nullptr, "Connect", Kind::Primary, ImVec2(bw, ImGui::GetItemRectSize().y)) || enter)
             connect_to(app);
+#else
+        bool enter = android_edit_field(g_shell.url, sizeof(g_shell.url), w - bw - px(8), "Console address",
+                                        "Tap to enter the address");
+        ImGui::SameLine(0, px(8));
+        bool go = button("##connect_empty", nullptr, "Connect", Kind::Primary, ImVec2(bw, ImGui::GetItemRectSize().y));
+        if (go && !g_shell.url[0]) {
+            // No address yet: ask for one first.
+            std::string out;
+            go = g_android_activity && glint::android::edit_text(g_android_activity, "Console address", "", out) &&
+                 !out.empty();
+            if (go) std::snprintf(g_shell.url, sizeof(g_shell.url), "%s", out.c_str());
+        }
+        if (go || enter) connect_to(app);
+#endif
         if (link == Link::Failed) {
             bool elsewhere = watched_elsewhere(app);
             ImGui::PushFont(F.small);
@@ -5186,6 +5282,7 @@ static void draw_ui(glint::App& app, VideoTexture& texture)
             set_fullscreen(!g_shell.fullscreen);
         if (ImGui::IsItemHovered()) g_shell.pointer_on_controls = true;
         tip(g_shell.fullscreen ? "Leave full screen  (F11)" : "Full screen  (F11)");
+#ifndef __ANDROID__
         tx -= ib + px(8);
         ImGui::SetCursorScreenPos(ImVec2(tx, ty));
         if (button("##gallery_btn", icon::library, F.icons ? nullptr : "Gallery", Kind::Glass,
@@ -5193,6 +5290,7 @@ static void draw_ui(glint::App& app, VideoTexture& texture)
             g_shell.gallery_open = true;
         if (ImGui::IsItemHovered()) g_shell.pointer_on_controls = true;
         tip("Gallery  (G)");
+#endif
 
         // Bottom: the command bar, only while there is a picture to act on
         // (side by side's control panel takes its place).
@@ -5201,8 +5299,14 @@ static void draw_ui(glint::App& app, VideoTexture& texture)
             float bh = px(44), gap = px(6), pad = px(6), sep = px(13);
             float bw_sound = px(44), vol_w = px(150);
             std::string rec_label = rec_on ? format_clock(rec.seconds) : "Record";
+#ifdef _WIN32
             float bw_shot = button_width(icon::camera, "Screenshot");
             float bw_rec = button_width(icon::record, rec_label.c_str());
+#else
+            // Capture is not in this build: no screenshot and record buttons.
+            (void)rec_label;
+            float bw_shot = 0.0f, bw_rec = 0.0f;
+#endif
             float bw_live = 0.0f;
             static const char* lat[] = {"Lowest", "Balanced", "Smooth"};
             float lat_w = segmented_width(lat, 3);
@@ -5504,6 +5608,7 @@ static int run_gallery_test(const std::string& dir)
 // Offline decoder test on a recording: Annex-B packets as the payload sends
 // them, decoded as fast as possible. Prints speed and CPU cost, and writes one
 // FNV-1a hash of the luma plane per frame so GPU and CPU output can be diffed.
+#ifndef __ANDROID__
 static int run_decode_file_test(const std::string& path, bool gpu, const std::string& hash_out)
 {
     AVFormatContext* in = nullptr;
@@ -5671,6 +5776,7 @@ static int run_yuv_test(const std::string& path, bool gpu_decode)
     avformat_close_input(&in);
     return 0;   // accuracy is judged offline against an exact reference (GPU and CPU differ by design)
 }
+#endif   // !__ANDROID__
 
 // --- settings that survive a restart ------------------------------------------
 
@@ -5700,7 +5806,11 @@ static glint::AppSettings capture_settings(glint::App& app)
     s.window_y = g_shell.normal[1];
     s.window_w = g_shell.normal[2];
     s.window_h = g_shell.normal[3];
+#ifdef _WIN32
     s.maximized = g_window && !g_shell.fullscreen && glfwGetWindowAttrib(g_window, GLFW_MAXIMIZED) != 0;
+#else
+    s.maximized = false;
+#endif
     s.fullscreen = g_shell.fullscreen;
     return s;
 }
@@ -5727,6 +5837,7 @@ static void apply_settings(glint::App& app, const glint::AppSettings& s, bool ke
 }
 
 // A saved position is used only if its title bar lands on a connected monitor.
+#ifndef __ANDROID__
 static bool position_visible(int x, int y, int w)
 {
     int count = 0;
@@ -5739,6 +5850,7 @@ static bool position_visible(int x, int y, int w)
     }
     return false;
 }
+#endif   // !__ANDROID__
 
 // Settings test: save, reload, compare, and that bad values fall back.
 static int run_settings_test()
@@ -5815,6 +5927,7 @@ static int run_settings_test()
     return failures ? 1 : 0;
 }
 
+#ifndef __ANDROID__
 int main(int argc, char** argv)
 {
     glint::attach_parent_console();   // no console window of our own (-mwindows)
@@ -6154,3 +6267,305 @@ int main(int argc, char** argv)
     glfwTerminate();
     return 0;
 }
+
+#endif   // !__ANDROID__
+
+#ifdef __ANDROID__
+// ---------------------------------------------------------------------------
+// Android entry: native_app_glue loop, Vulkan through an ANativeWindow.
+// The frame body mirrors the Windows loop; the platform shell is replaced.
+// ---------------------------------------------------------------------------
+
+static glint::App g_app;
+static VideoTexture g_texture;
+static uint64_t g_frame_seen = 0;
+static ANativeWindow* g_android_window = nullptr;
+static bool g_android_ready = false;   // Vulkan + ImGui are up
+static bool g_android_quit = false;
+
+// UI scale from the display density and size: the desktop build sizes its
+// window at 1440x860 (scale 1.0); the tablet and phone versions read the same
+// at a larger scale. Denser screens get the larger of the two factors.
+static float compute_ui_scale(struct android_app* state, int w, int h)
+{
+    float dpi_scale = 2.0f;
+    if (state->config) {
+        int dpi = AConfiguration_getDensity(state->config);
+        if (dpi > 0) dpi_scale = (float)dpi / 160.0f;
+    }
+    float size_scale = (float)std::min(w, h) / 860.0f;
+    return std::clamp(std::max(dpi_scale, size_scale), 1.0f, 3.2f);
+}
+
+static void android_init_gui(struct android_app* state)
+{
+    g_android_window = state->window;
+    if (g_android_ready || !g_android_window) return;
+    int w = ANativeWindow_getWidth(g_android_window);
+    int h = ANativeWindow_getHeight(g_android_window);
+    if (w <= 0 || h <= 0) return;
+    float scale = compute_ui_scale(state, w, h);
+
+    ImVector<const char*> extensions;
+    extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    SetupVulkan(extensions);
+
+    VkAndroidSurfaceCreateInfoKHR info = {};
+    info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    info.window = g_android_window;
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    VkResult err = vkCreateAndroidSurfaceKHR(g_Instance, &info, g_Allocator, &surface);
+    check_vk_result(err);
+    SetupVulkanWindow(&g_MainWindowData, surface, w, h);
+
+    create_upload_resources();
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ui::S = scale;
+    ui::apply_style(scale);
+
+    ImGui_ImplVulkan_InitInfo init_info = {};
+    init_info.Instance = g_Instance;
+    init_info.PhysicalDevice = g_PhysicalDevice;
+    init_info.Device = g_Device;
+    init_info.QueueFamily = g_QueueFamily;
+    init_info.Queue = g_Queue;
+    init_info.PipelineCache = g_PipelineCache;
+    init_info.DescriptorPool = g_DescriptorPool;
+    init_info.RenderPass = g_MainWindowData.RenderPass;
+    init_info.Subpass = 0;
+    init_info.MinImageCount = g_MinImageCount;
+    init_info.ImageCount = g_MainWindowData.ImageCount;
+    init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    init_info.Allocator = g_Allocator;
+    init_info.CheckVkResultFn = check_vk_result;
+    ImGui_ImplVulkan_Init(&init_info);
+
+    static std::string ini_path = (std::filesystem::u8path(glint::settings_dir()) / "imgui.ini").u8string();
+    io.IniFilename = ini_path.c_str();
+    ui::load_fonts(scale);
+    g_android_ready = true;
+    glint::logf("android: window %dx%d, UI scale %.2f", w, h, scale);
+}
+
+static void android_teardown_gui()
+{
+    if (!g_android_ready) return;
+    VkResult err = vkDeviceWaitIdle(g_Device);
+    check_vk_result(err);
+    destroy_texture(g_texture);
+    enhance_destroy();
+    yuv_converter_destroy();
+    if (g_UploadFence) {
+        vkDestroyFence(g_Device, g_UploadFence, g_Allocator);
+        g_UploadFence = VK_NULL_HANDLE;
+    }
+    if (g_UploadPool) {
+        vkDestroyCommandPool(g_Device, g_UploadPool, g_Allocator);
+        g_UploadPool = VK_NULL_HANDLE;
+    }
+    ImGui_ImplVulkan_Shutdown();
+    ImGui::DestroyContext();
+    ImGui_ImplVulkanH_DestroyWindow(g_Instance, g_Device, &g_MainWindowData, g_Allocator);
+    g_android_ready = false;
+}
+
+// Back closes whatever is open, then toggles the controls; it never leaves
+// the app while a stream is running (Android's own back gesture ends it).
+static int32_t android_input_event(struct android_app* state, AInputEvent* event)
+{
+    (void)state;
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+        int32_t code = AKeyEvent_getKeyCode(event);
+        int32_t action = AKeyEvent_getAction(event);
+        if (action == AKEY_EVENT_ACTION_UP && code == AKEYCODE_BACK) {
+            if (g_shell.settings_open) g_shell.settings_open = false;
+            else if (g_shell.gallery_open) g_shell.gallery_open = false;
+            else g_shell.controls_pinned_hidden = !g_shell.controls_pinned_hidden;
+            g_shell.last_activity = ImGui::GetTime();
+            return 1;
+        }
+        return 0;
+    }
+    if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION || !g_android_ready) return 0;
+    ImGuiIO& io = ImGui::GetIO();
+    int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    int32_t count = AMotionEvent_getPointerCount(event);
+    switch (action) {
+    case AMOTION_EVENT_ACTION_DOWN:
+    case AMOTION_EVENT_ACTION_POINTER_DOWN: {
+        int32_t idx = count - 1;
+        float x = AMotionEvent_getX(event, idx), y = AMotionEvent_getY(event, idx);
+        io.AddMousePosEvent(x, y);
+        if (count >= 2) io.AddMouseButtonEvent(1, true);   // two fingers: pan
+        else io.AddMouseButtonEvent(0, true);
+        g_shell.last_activity = ImGui::GetTime();
+        break;
+    }
+    case AMOTION_EVENT_ACTION_MOVE: {
+        float x = AMotionEvent_getX(event, 0), y = AMotionEvent_getY(event, 0);
+        io.AddMousePosEvent(x, y);
+        if (count >= 2) {
+            static float last_span = 0.0f;
+            float dx = AMotionEvent_getX(event, 1) - AMotionEvent_getX(event, 0);
+            float dy = AMotionEvent_getY(event, 1) - AMotionEvent_getY(event, 0);
+            float span = std::sqrt(dx * dx + dy * dy);
+            if (last_span > 0.0f && span > 0.0f) io.AddMouseWheelEvent(0.0f, (span - last_span) / 80.0f);
+            last_span = span;
+        }
+        g_shell.last_activity = ImGui::GetTime();
+        break;
+    }
+    case AMOTION_EVENT_ACTION_UP:
+    case AMOTION_EVENT_ACTION_POINTER_UP:
+    case AMOTION_EVENT_ACTION_CANCEL:
+        io.AddMouseButtonEvent(0, false);
+        io.AddMouseButtonEvent(1, false);
+        break;
+    }
+    return 1;
+}
+
+static void android_handle_cmd(struct android_app* state, int32_t cmd)
+{
+    switch (cmd) {
+    case APP_CMD_INIT_WINDOW:
+        android_init_gui(state);
+        break;
+    case APP_CMD_WINDOW_RESIZED:
+    case APP_CMD_CONFIG_CHANGED:
+        g_SwapChainRebuild = true;
+        break;
+    case APP_CMD_TERM_WINDOW:
+        // Surface gone (rotation or task switch): drop the swapchain and the
+        // session; the frame loop rebuilds both on the next window.
+        android_teardown_gui();
+        g_android_window = nullptr;
+        g_app.stop();
+        break;
+    case APP_CMD_PAUSE:
+        // Backgrounded: free the console for another viewer, as Windows does
+        // when the window closes.
+        g_app.stop();
+        break;
+    case APP_CMD_DESTROY:
+        g_android_quit = true;
+        break;
+    default:
+        break;
+    }
+}
+
+// One frame: the same body as the Windows loop, with the platform parts
+// swapped (framebuffer size, no iconified state, no window position).
+static void android_one_frame()
+{
+    int fb_width = ANativeWindow_getWidth(g_android_window);
+    int fb_height = ANativeWindow_getHeight(g_android_window);
+    if (fb_width <= 0 || fb_height <= 0) return;
+    if (g_SwapChainRebuild || g_MainWindowData.Width != fb_width || g_MainWindowData.Height != fb_height) {
+        ImGui_ImplVulkan_SetMinImageCount(g_MinImageCount);
+        ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, &g_MainWindowData,
+                                               g_QueueFamily, g_Allocator, fb_width, fb_height, g_MinImageCount);
+        g_MainWindowData.FrameIndex = 0;
+        g_SwapChainRebuild = false;
+    }
+
+    process_gallery_textures();
+    process_viewer_texture();
+    picture_update();
+    auto frame = g_app.take_frame(g_frame_seen);
+    if (frame && frame->width > 0 && frame->height > 0) present_picture(g_texture, *frame, g_app);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2((float)fb_width, (float)fb_height);
+    io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+    ImGui_ImplVulkan_NewFrame();
+    ImGui::NewFrame();
+    draw_ui(g_app, g_texture);
+    ui::g_ui_animating = false;
+
+    // Settings are saved once they settle, like the desktop build.
+    static glint::AppSettings saved = capture_settings(g_app);
+    static double dirty_since = -1.0;
+    glint::AppSettings current = capture_settings(g_app);
+    if (current != saved) {
+        if (dirty_since < 0) dirty_since = ImGui::GetTime();
+        if (ImGui::GetTime() - dirty_since > 1.0 && !ImGui::IsAnyMouseDown()) {
+            std::string error;
+            if (glint::save_settings(current, error)) saved = current;
+            else glint::logf("settings: %s", error.c_str());
+            dirty_since = -1.0;
+        }
+    } else {
+        dirty_since = -1.0;
+    }
+
+    ImGui::Render();
+    ImDrawData* draw_data = ImGui::GetDrawData();
+    if (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f) return;
+    g_MainWindowData.ClearValue.color.float32[0] = 0.0f;
+    g_MainWindowData.ClearValue.color.float32[1] = 0.0f;
+    g_MainWindowData.ClearValue.color.float32[2] = 0.0f;
+    g_MainWindowData.ClearValue.color.float32[3] = 1.0f;
+    FrameRender(&g_MainWindowData, draw_data);
+    FramePresent(&g_MainWindowData);
+}
+
+extern "C" void android_main(struct android_app* state)
+{
+    state->onAppCmd = android_handle_cmd;
+    state->onInputEvent = android_input_event;
+
+    glint::android::set_app_paths(state->activity->internalDataPath);
+    g_android_activity = state->activity;
+    glint::log_open(glint::settings_dir());
+    glint::logf("Glint " GLINT_VERSION " starting on %s; settings in %s",
+              glint::android::os_description().c_str(), glint::settings_dir().c_str());
+    glint::AppSettings settings;
+    {
+        std::vector<std::string> warnings;
+        glint::load_settings(settings, warnings);
+        for (const auto& w : warnings) glint::logf("settings: %s", w.c_str());
+    }
+    std::snprintf(g_shell.url, sizeof(g_shell.url), "%s", settings.console_url.c_str());
+
+    g_texture.live = true;
+    apply_settings(g_app, settings, false);
+    g_app.set_frame_notify([state] { ALooper_wake(state->looper); });
+    if (g_shell.url[0]) g_app.start(g_shell.url);
+
+    for (;;) {
+        int events = 0;
+        struct android_poll_source* source = nullptr;
+        int timeout = g_android_ready ? (ui::g_ui_animating ? 0 : 16) : 250;
+        // NDK r27+ removed ALooper_pollAll; pollOnce in a loop drains what is
+        // there, then draws. A negative result means the timeout expired.
+        for (;;) {
+            int ident = ALooper_pollOnce(timeout, nullptr, &events, (void**)&source);
+            if (ident < 0) break;
+            if (source) source->process(state, source);
+            timeout = 0;
+            if (state->destroyRequested || g_android_quit) break;
+        }
+        if (state->destroyRequested || g_android_quit) break;
+        if (g_android_ready && g_android_window) android_one_frame();
+    }
+
+    {
+        std::string error;
+        glint::AppSettings last = capture_settings(g_app);
+        if (last != settings && !glint::save_settings(last, error)) glint::logf("settings: %s", error.c_str());
+    }
+    g_app.stop();
+    glint::logf("exit");
+    glint::log_close();
+    android_teardown_gui();
+    CleanupVulkan();
+}
+
+#endif   // __ANDROID__
