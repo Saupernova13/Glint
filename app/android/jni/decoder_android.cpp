@@ -129,6 +129,7 @@ struct H264Decoder::Impl {
 
     // Output geometry, refreshed on each format change.
     int width = 0, height = 0;
+    int raw_height = 0;             // before cropping: the plane height when slice-height is missing
     int stride = 0, slice = 0;
     int crop_l = 0, crop_t = 0, crop_r = 0, crop_b = 0;
     int color = kColorYuv420SemiPlanar;
@@ -156,7 +157,7 @@ struct H264Decoder::Impl {
         waiting_csd = true;
         csd0.clear();
         csd1.clear();
-        width = height = stride = slice = 0;
+        width = height = raw_height = stride = slice = 0;
         crop_l = crop_t = crop_r = crop_b = 0;
         hardware_active = false;
     }
@@ -216,6 +217,13 @@ struct H264Decoder::Impl {
         AMediaFormat_setString(configure_fmt, "mime", "video/avc");
         AMediaFormat_setBuffer(configure_fmt, "csd-0", csd0.data(), csd0.size());
         AMediaFormat_setBuffer(configure_fmt, "csd-1", csd1.data(), csd1.size());
+        // A live stream: ask for pictures as soon as they decode instead of
+        // after the codec's reorder window (API 30 key; vendor keys for older
+        // Qualcomm and Exynos decoders). Unknown keys are ignored.
+        AMediaFormat_setInt32(configure_fmt, "low-latency", 1);
+        AMediaFormat_setInt32(configure_fmt, "vendor.qti-ext-dec-low-latency.enable", 1);
+        AMediaFormat_setInt32(configure_fmt, "vendor.low-latency.enable", 1);
+        AMediaFormat_setInt32(configure_fmt, "priority", 0);   // realtime
         media_status_t st = AMediaCodec_configure(codec, configure_fmt, nullptr, nullptr, 0);
         if (st != AMEDIA_OK) {
             error = "MediaCodec could not configure the decoder (" + std::to_string((int)st) + ").";
@@ -240,7 +248,7 @@ struct H264Decoder::Impl {
         if (!fmt) return;
         int32_t v = 0;
         if (AMediaFormat_getInt32(fmt, "width", &v)) width = v;
-        if (AMediaFormat_getInt32(fmt, "height", &v)) height = v;
+        if (AMediaFormat_getInt32(fmt, "height", &v)) height = raw_height = v;
         if (AMediaFormat_getInt32(fmt, "stride", &v) && v > 0) stride = v;
         if (AMediaFormat_getInt32(fmt, "slice-height", &v) && v > 0) slice = v;
         if (AMediaFormat_getInt32(fmt, "crop-left", &v)) crop_l = v;
@@ -252,7 +260,7 @@ struct H264Decoder::Impl {
         if (crop_r >= crop_l && crop_r > 0) width = crop_r - crop_l + 1;
         if (crop_b >= crop_t && crop_b > 0) height = crop_b - crop_t + 1;
         if (stride <= 0) stride = width;
-        if (slice <= 0) slice = height;
+        if (slice <= 0) slice = std::max(raw_height, height);   // the chroma plane follows the full coded height
     }
 
     // One access unit in (copy to the codec), everything currently decoded
@@ -269,9 +277,12 @@ struct H264Decoder::Impl {
         const int ys = stride;
         const uint8_t* y = buf + (size_t)crop_t * ys + crop_l;
         const bool nv12 = color != kColorYuv420Planar;
+        // The crop moves the chroma origin too: half the rows; NV12 keeps the
+        // byte column (interleaved pairs), I420 halves it.
         size_t chroma_off = (size_t)slice * stride;
+        const size_t chroma_crop = (size_t)(crop_t / 2) * (nv12 ? ys : ys / 2) + (size_t)(nv12 ? crop_l & ~1 : crop_l / 2);
         auto fits = [&](size_t off) {
-            return off + (size_t)(h / 2) * ys + w <= cap;
+            return off + chroma_crop + (size_t)(h / 2) * ys + w <= cap;
         };
         if (!fits(chroma_off)) {
             size_t aligned = (size_t)((slice + 2047) & ~2047) * stride;
@@ -281,6 +292,7 @@ struct H264Decoder::Impl {
             error = "The decoder's buffer is smaller than the picture.";
             return false;
         }
+        chroma_off += chroma_crop;
 
         picture.width = w;
         picture.height = h;
@@ -327,70 +339,72 @@ struct H264Decoder::Impl {
         return true;
     }
 
+    // Contract (decoder.h, as on Windows): true when `picture` holds a new
+    // picture; false with an empty error when the codec has nothing yet.
     bool decode(const uint8_t* data, size_t size, uint32_t pts, Picture& picture, std::string& error)
     {
         if (!codec) {
+            // A failed configure closed it; counting this lets the App fall
+            // back to the software decoder instead of stalling.
             error = "The decoder is not open.";
+            if (hw) gpu_failures++;
             return false;
         }
         if (waiting_csd) {
-            if (!pull_csd(data, size)) {
-                error = "Waiting for a keyframe with SPS/PPS.";
-                return false;
-            }
-            std::string start_err;
-            if (!configure_and_start(data, size, start_err)) {
-                error = start_err;
+            if (!pull_csd(data, size)) return false;   // not a keyframe yet: nothing to show, not an error
+            if (!configure_and_start(data, size, error)) {
                 if (hw) gpu_failures++;
                 return false;
             }
         }
 
-        // Hand the access unit to the codec.
-        for (int attempt = 0; attempt < 30; attempt++) {
-            ssize_t ib = AMediaCodec_dequeueInputBuffer(codec, 10);
+        // Hand the access unit to the codec. Dropping one would smear every
+        // picture up to the next keyframe, so wait for a slot (draining
+        // output meanwhile, which is what frees one) for up to ~100 ms.
+        bool produced = false;
+        bool queued = false;
+        for (int attempt = 0; attempt < 50 && !queued; attempt++) {
+            ssize_t ib = AMediaCodec_dequeueInputBuffer(codec, 2000);
             if (ib >= 0) {
                 size_t cap = 0;
                 uint8_t* buf = AMediaCodec_getInputBuffer(codec, (size_t)ib, &cap);
-                if (!buf) {
-                    error = "Could not get the decoder's input buffer.";
+                if (!buf || size > cap) {
+                    AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, 0, 0, 0);   // give the slot back empty
+                    error = !buf ? "Could not get the decoder's input buffer."
+                                 : "An access unit is larger than the decoder's input buffer.";
                     if (hw) gpu_failures++;
-                    return false;
-                }
-                if (size > cap) {
-                    // Should not happen at 1080p; drop rather than corrupt.
-                    AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, 0, 0, 0);   // empty packet
-                    if (!failed_logged) {
-                        failed_logged = true;
-                        error = "An access unit is larger than the decoder's input buffer.";
-                    }
                     return false;
                 }
                 std::memcpy(buf, data, size);
                 int64_t us = ((int64_t)pts * 1000000LL) / 90000LL;   // 90 kHz -> microseconds
                 media_status_t st = AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, size, us, 0);
                 if (st != AMEDIA_OK) {
-                    error = "Could not queue the frame for decoding.";
+                    error = "Could not queue the frame for decoding (" + std::to_string((int)st) + ").";
                     if (hw) gpu_failures++;
                     return false;
                 }
-                break;
+                queued = true;
+            } else if (ib == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+                if (!drain_outputs(picture, produced, error)) return false;
+            } else {
+                error = "The decoder rejected its input queue (" + std::to_string((int)ib) + ").";
+                if (hw) gpu_failures++;
+                return false;
             }
-            if (ib == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-                drain_outputs(picture, error, false);
-                continue;
-            }
-            error = "The decoder rejected its input queue.";
+        }
+        if (!queued) {
+            error = "The decoder stopped taking input.";
             if (hw) gpu_failures++;
             return false;
         }
-
-        return drain_outputs(picture, error, true);
+        if (!drain_outputs(picture, produced, error)) return false;
+        return produced;
     }
 
-    bool drain_outputs(Picture& picture, std::string& error, bool require_one)
+    // Everything decoded so far out of the codec; the newest lands in
+    // `picture` (older ones are stale for a live view). False on a codec error.
+    bool drain_outputs(Picture& picture, bool& produced, std::string& error)
     {
-        bool any = false;
         for (;;) {
             AMediaCodecBufferInfo info{};
             ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec, &info, 0);
@@ -398,38 +412,30 @@ struct H264Decoder::Impl {
                 read_output_format();
                 continue;
             }
-            if (ob == AMEDIACODEC_INFO_TRY_AGAIN_LATER || ob == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
-                if (!any && require_one) {
-                    // The decoder is still filling its reorder pipeline; not an
-                    // error - the next access unit will bring a picture.
-                    return true;
-                }
-                break;
-            }
+            if (ob == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) continue;
+            if (ob == AMEDIACODEC_INFO_TRY_AGAIN_LATER) return true;
             if (ob < 0) {
                 error = "The decoder reported a failure (" + std::to_string((int)ob) + ").";
                 if (hw) gpu_failures++;
                 return false;
             }
-            uint8_t* buf = nullptr;
             size_t cap = 0;
+            uint8_t* buf = AMediaCodec_getOutputBuffer(codec, (size_t)ob, &cap);
+            if (buf && info.size <= 0) {   // a flag-only buffer: nothing to show
+                AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, false);
+                continue;
+            }
             bool ok = false;
-            buf = AMediaCodec_getOutputBuffer(codec, (size_t)ob, &cap);
-            if (buf) ok = copy_frame(buf, cap, picture, error);
-            AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, 0);
+            if (buf) ok = copy_frame(buf + info.offset, (size_t)info.size, picture, error);   // offset/size: the valid range
+            else error = "Could not read the decoder's output buffer.";
+            AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, false);
             if (!ok) {
                 if (hw) gpu_failures++;
                 return false;
             }
             gpu_failures = 0;
-            any = true;
-            break;   // one picture per call; extras come with the next AU
+            produced = true;
         }
-        if (!any && require_one) {
-            // Nothing yet: the decoder's internal delay, not a failure.
-            return true;
-        }
-        return true;
     }
 };
 
