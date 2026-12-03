@@ -6,6 +6,7 @@
 #include <sys/system_properties.h>
 
 #include <cstring>
+#include <mutex>
 
 namespace glint {
 namespace android {
@@ -35,43 +36,90 @@ std::string os_description()
     return std::string("Android ") + release + " (API " + sdk + ")";
 }
 
-bool edit_text(ANativeActivity* activity, const char* title, const std::string& current, std::string& out)
+namespace {
+std::mutex g_text_m;
+bool g_text_open = false;       // a dialog is showing
+bool g_text_ready = false;      // an answer is waiting for take_text_result
+std::string g_text;
+ALooper* g_looper = nullptr;
+}  // namespace
+
+void set_looper(ALooper* looper)
+{
+    g_looper = looper;
+}
+
+bool request_text(ANativeActivity* activity, const char* title, const std::string& current)
 {
     if (!activity || !activity->vm || !activity->clazz) return false;
-    JNIEnv* env = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_text_m);
+        if (g_text_open) return false;   // one at a time (a double tap)
+        g_text_open = true;
+        g_text_ready = false;
+    }
     JavaVM* vm = activity->vm;
-    if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return false;
-
+    JNIEnv* env = nullptr;
+    bool attached_here = false;
+    if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) env = nullptr;
+        else attached_here = true;
+    }
     bool shown = false;
-    jstring jtitle = env->NewStringUTF(title ? title : "");
-    jstring jcurrent = env->NewStringUTF(current.c_str());
-    if (jtitle && jcurrent) {
+    if (env) {
+        jstring jtitle = env->NewStringUTF(title ? title : "");
+        jstring jcurrent = env->NewStringUTF(current.c_str());
         jclass cls = env->GetObjectClass(activity->clazz);
-        jmethodID mid = cls ? env->GetMethodID(cls, "promptText",
-                                               "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
-                             : nullptr;
-        if (mid) {
-            jstring jres = (jstring)env->CallObjectMethod(activity->clazz, mid, jtitle, jcurrent);
-            shown = true;
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();   // the dialog could not be built; treat as not shown
-                shown = false;
-            } else if (jres) {
-                const char* s = env->GetStringUTFChars(jres, nullptr);
-                if (s) {
-                    if (*s) out = s;   // empty means cancelled or cleared
-                    env->ReleaseStringUTFChars(jres, s);
-                }
-                env->DeleteLocalRef(jres);
-            }
+        jmethodID mid = cls ? env->GetMethodID(cls, "promptText", "(Ljava/lang/String;Ljava/lang/String;)V") : nullptr;
+        if (mid && jtitle && jcurrent) {
+            env->CallVoidMethod(activity->clazz, mid, jtitle, jcurrent);
+            shown = !env->ExceptionCheck();
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionDescribe();   // to logcat
+            env->ExceptionClear();
         }
         if (cls) env->DeleteLocalRef(cls);
+        if (jtitle) env->DeleteLocalRef(jtitle);
+        if (jcurrent) env->DeleteLocalRef(jcurrent);
+        if (attached_here) vm->DetachCurrentThread();
     }
-    if (jtitle) env->DeleteLocalRef(jtitle);
-    if (jcurrent) env->DeleteLocalRef(jcurrent);
-    vm->DetachCurrentThread();
+    if (!shown) {
+        std::lock_guard<std::mutex> lock(g_text_m);
+        g_text_open = false;
+    }
     return shown;
+}
+
+bool take_text_result(std::string& out)
+{
+    std::lock_guard<std::mutex> lock(g_text_m);
+    if (!g_text_ready) return false;
+    g_text_ready = false;
+    out = g_text;
+    return true;
 }
 
 }  // namespace android
 }  // namespace glint
+
+// GlintActivity.nativeTextResult, on the UI thread: null means cancelled.
+extern "C" JNIEXPORT void JNICALL
+Java_za_co_raavivi_glint_GlintActivity_nativeTextResult(JNIEnv* env, jclass, jstring text)
+{
+    using namespace glint::android;
+    {
+        std::lock_guard<std::mutex> lock(g_text_m);
+        g_text_open = false;
+        g_text.clear();
+        if (text) {
+            const char* s = env->GetStringUTFChars(text, nullptr);
+            if (s) {
+                g_text = s;
+                env->ReleaseStringUTFChars(text, s);
+            }
+            g_text_ready = true;
+        }
+    }
+    if (g_looper) ALooper_wake(g_looper);
+}

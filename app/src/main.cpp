@@ -3203,7 +3203,8 @@ static ANativeActivity* g_android_activity = nullptr;
 
 // Android text entry: Dear ImGui has no soft-keyboard backend, so address
 // fields are read-only look-alikes that open the platform dialog with the IME.
-// Returns true when the address changed.
+// The dialog does not block; its answer is applied (and connected to) by the
+// frame loop, so this always returns false.
 static bool android_edit_field(char* buf, size_t cap, float width, const char* title, const char* placeholder)
 {
     using namespace ui;
@@ -3218,15 +3219,9 @@ static bool android_edit_field(char* buf, size_t cap, float width, const char* t
     const char* shown = buf[0] ? buf : placeholder;
     dl->AddText(p + ImVec2(px(10), (h - ImGui::GetFontSize()) * 0.5f), ink(buf[0] ? C.text : C.faint), shown);
     ImGui::PopFont();
-    bool edited = false;
-    if (tapped && g_android_activity) {
-        std::string out;
-        if (glint::android::edit_text(g_android_activity, title, buf, out) && !out.empty()) {
-            std::snprintf(buf, cap, "%s", out.c_str());
-            edited = true;
-        }
-    }
-    return edited;
+    (void)cap;
+    if (tapped && g_android_activity) glint::android::request_text(g_android_activity, title, buf);
+    return false;
 }
 #endif
 
@@ -5130,11 +5125,9 @@ static void draw_empty_state(glint::App& app, ImVec2 center)
         ImGui::SameLine(0, px(8));
         bool go = button("##connect_empty", nullptr, "Connect", Kind::Primary, ImVec2(bw, ImGui::GetItemRectSize().y));
         if (go && !g_shell.url[0]) {
-            // No address yet: ask for one first.
-            std::string out;
-            go = g_android_activity && glint::android::edit_text(g_android_activity, "Console address", "", out) &&
-                 !out.empty();
-            if (go) std::snprintf(g_shell.url, sizeof(g_shell.url), "%s", out.c_str());
+            // No address yet: ask for one first (the frame loop connects on OK).
+            if (g_android_activity) glint::android::request_text(g_android_activity, "Console address", "");
+            go = false;
         }
         if (go || enter) connect_to(app);
 #endif
@@ -6300,6 +6293,7 @@ static uint64_t g_frame_seen = 0;
 static ANativeWindow* g_android_window = nullptr;
 static bool g_android_ready = false;   // Vulkan + ImGui are up
 static bool g_android_quit = false;
+static bool g_android_resume = false;  // a session was running when the app was backgrounded
 
 // --- crash diagnostics ------------------------------------------------------
 // A native crash in a NativeActivity is otherwise a silent "keeps stopping".
@@ -6422,11 +6416,15 @@ static void android_init_gui(struct android_app* state)
     float scale = compute_ui_scale(state, w, h);
     glint::logf("android: init window %dx%d scale %.2f", w, h, scale);
 
-    ImVector<const char*> extensions;
-    extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
-    extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
-    SetupVulkan(extensions);
-    glint::logf("android: vulkan instance and device up");
+    // The instance and device live as long as the process; each new window
+    // (after a task switch) only needs a surface and a swapchain.
+    if (g_Instance == VK_NULL_HANDLE) {
+        ImVector<const char*> extensions;
+        extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+        SetupVulkan(extensions);
+        glint::logf("android: vulkan instance and device up");
+    }
 
     VkAndroidSurfaceCreateInfoKHR info = {};
     info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
@@ -6501,6 +6499,7 @@ static int32_t android_input_event(struct android_app* state, AInputEvent* event
         int32_t code = AKeyEvent_getKeyCode(event);
         int32_t action = AKeyEvent_getAction(event);
         if (action == AKEY_EVENT_ACTION_UP && code == AKEYCODE_BACK) {
+            if (!g_android_ready) return 1;   // no UI yet (no ImGui context)
             if (g_shell.settings_open) g_shell.settings_open = false;
             else if (g_shell.gallery_open) g_shell.gallery_open = false;
             else g_shell.controls_pinned_hidden = !g_shell.controls_pinned_hidden;
@@ -6559,16 +6558,25 @@ static void android_handle_cmd(struct android_app* state, int32_t cmd)
         g_SwapChainRebuild = true;
         break;
     case APP_CMD_TERM_WINDOW:
-        // Surface gone (rotation or task switch): drop the swapchain and the
-        // session; the frame loop rebuilds both on the next window.
+        // Surface gone (task switch): drop the swapchain and the session; the
+        // next window rebuilds the swapchain and RESUME reconnects.
         android_teardown_gui();
         g_android_window = nullptr;
+        if (g_app.running()) g_android_resume = true;
         g_app.stop();
         break;
     case APP_CMD_PAUSE:
         // Backgrounded: free the console for another viewer, as Windows does
         // when the window closes.
+        if (g_app.running()) g_android_resume = true;
         g_app.stop();
+        break;
+    case APP_CMD_RESUME:
+        if (g_android_resume && g_shell.url[0]) {
+            glint::logf("android: resumed, reconnecting to %s", g_shell.url);
+            g_app.start(g_shell.url);
+        }
+        g_android_resume = false;
         break;
     case APP_CMD_DESTROY:
         g_android_quit = true;
@@ -6609,6 +6617,17 @@ static void android_one_frame()
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
+    {
+        std::string text;
+        if (glint::android::take_text_result(text)) {
+            text.erase(0, text.find_first_not_of(" \t\r\n"));
+            text.erase(text.find_last_not_of(" \t\r\n") + 1);
+            if (!text.empty()) {
+                std::snprintf(g_shell.url, sizeof(g_shell.url), "%s", text.c_str());
+                connect_to(g_app);
+            }
+        }
+    }
     draw_ui(g_app, g_texture);
     ui::g_ui_animating = false;
 
@@ -6647,6 +6666,7 @@ extern "C" void android_main(struct android_app* state)
     glint::android::set_app_paths(state->activity->internalDataPath);
     crash_log_setup(state);
     g_android_activity = state->activity;
+    glint::android::set_looper(state->looper);
     glint::log_open(glint::settings_dir());
     glint::logf("Glint " GLINT_VERSION " starting on %s; settings in %s",
               glint::android::os_description().c_str(), glint::settings_dir().c_str());

@@ -5,9 +5,11 @@ import android.app.NativeActivity;
 import android.content.DialogInterface;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
+import android.widget.TextView;
 
 /**
  * The Glint activity: a NativeActivity with one Java nicety - a text dialog
@@ -20,72 +22,55 @@ public class GlintActivity extends NativeActivity {
         System.loadLibrary("glint");
     }
 
-    /** Shows a text dialog; blocks the calling (native) thread until done.
-     *  Returns the entered text, or null when cancelled. */
-    public String promptText(final String title, final String current) {
-        final Object lock = new Object();
-        final String[] result = new String[1];
-        final boolean[] done = {false};
+    /** The dialog's answer, back to native code: the text, or null when cancelled. */
+    private static native void nativeTextResult(String text);
+
+    /**
+     * Shows a text dialog and returns at once; the answer arrives through
+     * nativeTextResult. It must not block: the native thread that calls this
+     * also has to answer the glue's window and lifecycle callbacks, which the
+     * UI thread waits on (a rotation while a blocking dialog is open is an ANR).
+     */
+    public void promptText(final String title, final String current) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 final EditText input = new EditText(GlintActivity.this);
                 input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                input.setSingleLine(true);
                 input.setText(current);
                 input.setSelection(input.getText().length());
-                DialogInterface.OnClickListener ok = new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        result[0] = input.getText().toString();
-                        finish();
-                    }
-                    private void finish() {
-                        synchronized (lock) {
-                            done[0] = true;
-                            lock.notifyAll();
-                        }
-                    }
-                };
-                DialogInterface.OnClickListener cancel = new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        result[0] = null;
-                        synchronized (lock) {
-                            done[0] = true;
-                            lock.notifyAll();
-                        }
-                    }
-                };
-                DialogInterface.OnCancelListener onCancel = new DialogInterface.OnCancelListener() {
-                    @Override
-                    public void onCancel(DialogInterface dialog) {
-                        result[0] = null;
-                        synchronized (lock) {
-                            done[0] = true;
-                            lock.notifyAll();
-                        }
-                    }
-                };
-                new AlertDialog.Builder(GlintActivity.this)
+                final boolean[] answered = {false};
+                final AlertDialog dialog = new AlertDialog.Builder(GlintActivity.this)
                         .setTitle(title)
                         .setView(input)
-                        .setPositiveButton("OK", ok)
-                        .setNegativeButton("Cancel", cancel)
-                        .setOnCancelListener(onCancel)
-                        .show();
+                        .setPositiveButton("Connect", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface d, int which) {
+                                answered[0] = true;
+                                nativeTextResult(input.getText().toString());
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .create();
+                dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+                    @Override
+                    public void onDismiss(DialogInterface d) {
+                        if (!answered[0]) nativeTextResult(null);
+                    }
+                });
+                // The keyboard's Go/Enter key confirms, like the desktop text field.
+                input.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+                    @Override
+                    public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+                        return true;
+                    }
+                });
+                dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+                dialog.show();
             }
         });
-        synchronized (lock) {
-            while (!done[0]) {
-                try {
-                    lock.wait();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-        }
-        return result[0];
     }
 
     @Override
