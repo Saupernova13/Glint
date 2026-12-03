@@ -1,5 +1,9 @@
 #pragma once
 // Internal: UTF-8 <-> UTF-16 for Win32 calls. Not for public headers.
+// On Android there is nothing to convert: paths are plain UTF-8 (ASCII in
+// practice), so widen/narrow become byte casts.
+#ifdef _WIN32
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -40,3 +44,29 @@ inline std::string env_utf8(const wchar_t* name)
 }
 
 }
+
+#else
+
+#include <string>
+
+namespace glint {
+
+inline std::wstring widen(const std::string& s)
+{
+    std::wstring out;
+    out.reserve(s.size());
+    for (char c : s) out.push_back((unsigned char)c);
+    return out;
+}
+
+inline std::string narrow(const std::wstring& s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (wchar_t c : s) out.push_back((char)(c & 0xff));
+    return out;
+}
+
+}
+
+#endif

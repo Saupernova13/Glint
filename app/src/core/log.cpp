@@ -2,13 +2,22 @@
 #include "settings.h"
 #include "winutil.h"
 
+#ifdef _WIN32
 #include <shlobj.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#else
+#include <unistd.h>
+#ifdef __ANDROID__
+#include "android_platform.h"
+#endif
+#endif
 #include <zlib.h>
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <vector>
@@ -30,14 +39,22 @@ std::string join_path(const std::string& dir, const char* name)
 {
     if (dir.empty()) return name;
     char last = dir.back();
+#ifdef _WIN32
     return dir + (last == '\\' || last == '/' ? "" : "\\") + name;
+#else
+    return dir + (last == '\\' || last == '/' ? "" : "/") + name;
+#endif
 }
 
 std::string stamp_now(const char* fmt)
 {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
+#ifdef _WIN32
     localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
     char buf[64];
     std::strftime(buf, sizeof(buf), fmt, &tm);
     return buf;
@@ -45,7 +62,11 @@ std::string stamp_now(const char* fmt)
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out)
 {
+#ifdef _WIN32
     FILE* f = _wfopen(widen(path).c_str(), L"rb");
+#else
+    FILE* f = std::fopen(path.c_str(), "rb");
+#endif
     if (!f) return false;
     out.clear();
     uint8_t buf[65536];
@@ -154,7 +175,11 @@ private:
     {
         std::time_t now = std::time(nullptr);
         std::tm tm{};
+#ifdef _WIN32
         localtime_s(&tm, &now);
+#else
+        localtime_r(&now, &tm);
+#endif
         t = (uint16_t)((tm.tm_hour << 11) | (tm.tm_min << 5) | (tm.tm_sec / 2));
         d = (uint16_t)(((tm.tm_year - 80) << 9) | ((tm.tm_mon + 1) << 5) | tm.tm_mday);
     }
@@ -193,10 +218,15 @@ void log_open(const std::string& dir)
     if (g_log) return;
     std::string path = join_path(dir, "glint.log");
     std::string prev = join_path(dir, "glint.previous.log");
+#ifdef _WIN32
     std::wstring wpath = widen(path);
     if (GetFileAttributesW(wpath.c_str()) != INVALID_FILE_ATTRIBUTES)
         MoveFileExW(wpath.c_str(), widen(prev).c_str(), MOVEFILE_REPLACE_EXISTING);
     g_log = _wfopen(wpath.c_str(), L"wb");
+#else
+    if (access(path.c_str(), F_OK) == 0) std::rename(path.c_str(), prev.c_str());
+    g_log = std::fopen(path.c_str(), "wb");
+#endif
     if (!g_log) return;
     g_log_path = path;
     g_prev_path = prev;
@@ -219,11 +249,22 @@ void logf(const char* fmt, ...)
     std::vsnprintf(text, sizeof(text), fmt, args);
     va_end(args);
 
+#ifdef _WIN32
     SYSTEMTIME st;
     GetLocalTime(&st);
     char line[4200];
     int n = std::snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d.%03d %s\n", st.wYear, st.wMonth,
                           st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, text);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    char line[4200];
+    int n = std::snprintf(line, sizeof(line), "%04d-%02d-%02d %02d:%02d:%02d.%03d %s\n", tm.tm_year + 1900,
+                          tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+                          (int)(ts.tv_nsec / 1000000), text);
+#endif
     if (n < 0) return;
     if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
 
@@ -266,8 +307,12 @@ bool create_diagnostics(const std::string& out_dir, const std::string& system_in
     }
 
     std::string path = join_path(out_dir, ("Glint-diagnostics-" + stamp_now("%Y%m%d-%H%M%S") + ".zip").c_str());
+#ifdef _WIN32
     std::wstring wpath = widen(path);
     FILE* f = _wfopen(wpath.c_str(), L"wb");
+#else
+    FILE* f = std::fopen(path.c_str(), "wb");
+#endif
     if (!f) {
         error = "Could not create " + path + ".";
         return false;
@@ -285,7 +330,11 @@ bool create_diagnostics(const std::string& out_dir, const std::string& system_in
     if (ok) ok = zip.finish();
     if (std::fclose(f) != 0) ok = false;
     if (!ok) {
+#ifdef _WIN32
         DeleteFileW(wpath.c_str());
+#else
+        std::remove(path.c_str());
+#endif
         error = "Could not write the diagnostics file.";
         return false;
     }
@@ -295,15 +344,20 @@ bool create_diagnostics(const std::string& out_dir, const std::string& system_in
 
 std::string downloads_dir()
 {
+#ifdef _WIN32
     PWSTR p = nullptr;
     std::string out;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &p)) && p) out = narrow(p);
     if (p) CoTaskMemFree(p);
     return out.empty() ? settings_dir() : out;
+#else
+    return settings_dir();
+#endif
 }
 
 std::string windows_version()
 {
+#ifdef _WIN32
     typedef LONG(WINAPI * RtlGetVersionFn)(OSVERSIONINFOW*);
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     auto fn = ntdll ? (RtlGetVersionFn)(void*)GetProcAddress(ntdll, "RtlGetVersion") : nullptr;
@@ -314,16 +368,24 @@ std::string windows_version()
     std::snprintf(buf, sizeof(buf), "Windows %lu.%lu.%lu", (unsigned long)info.dwMajorVersion,
                   (unsigned long)info.dwMinorVersion, (unsigned long)info.dwBuildNumber);
     return buf;
+#else
+    return android::os_description();
+#endif
 }
 
 void reveal_in_explorer(const std::string& path)
 {
+#ifdef _WIN32
     std::wstring args = L"/select,\"" + widen(path) + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+#else
+    (void)path;   // no file manager hand-off from here on Android
+#endif
 }
 
 double process_cpu_seconds()
 {
+#ifdef _WIN32
     FILETIME created, exited, kernel, user;
     if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0.0;
     auto secs = [](const FILETIME& ft) {
@@ -333,10 +395,34 @@ double process_cpu_seconds()
         return (double)v.QuadPart / 1e7;
     };
     return secs(kernel) + secs(user);
+#else
+    FILE* f = std::fopen("/proc/self/stat", "r");
+    if (!f) return 0.0;
+    char buf[1024];
+    size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = 0;
+    // Field 2 (comm) may contain spaces and parentheses: skip past its last ')'.
+    const char* p = std::strrchr(buf, ')');
+    if (!p) return 0.0;
+    p++;
+    long ticks = sysconf(_SC_CLK_TCK);
+    if (ticks <= 0) ticks = 100;
+    // After comm: state(3), ppid(4)... utime is field 14, stime 15.
+    unsigned long long utime = 0, stime = 0;
+    for (int field = 3; field <= 15 && *p; field++) {
+        while (*p == ' ') p++;
+        if (field == 14) utime = std::strtoull(p, nullptr, 10);
+        if (field == 15) stime = std::strtoull(p, nullptr, 10);
+        while (*p && *p != ' ') p++;
+    }
+    return (double)(utime + stime) / (double)ticks;
+#endif
 }
 
 void attach_parent_console()
 {
+#ifdef _WIN32
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
     if (out && out != INVALID_HANDLE_VALUE) {
         DWORD type = GetFileType(out);
@@ -345,6 +431,7 @@ void attach_parent_console()
     if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;   // double-clicked
     std::freopen("CONOUT$", "w", stdout);
     std::freopen("CONOUT$", "w", stderr);
+#endif
 }
 
 }

@@ -13,8 +13,10 @@
 #include <mutex>
 #include <thread>
 
+#ifdef _WIN32
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 #endif
 
 namespace glint {
@@ -78,8 +80,17 @@ struct App::Impl {
     // Received frames waiting to be decoded.
     std::mutex q_m;
     std::deque<QueuedFrame> queue;
+#ifdef _WIN32
     HANDLE wake = nullptr;
     HANDLE timer = nullptr;
+#else
+    // The decode thread's wake-up. On POSIX, condition-variable timeouts are
+    // already precise, so the waitable-timer dance is not needed; a flag makes
+    // every wake-up lossless against a push that lands between locks.
+    std::mutex wake_m;
+    std::condition_variable wake_cv;
+    bool wake_flag = false;
+#endif
 
     // Pacing and receive statistics, under pace_m.
     mutable std::mutex pace_m;
@@ -113,16 +124,20 @@ struct App::Impl {
 
     Impl()
     {
+#ifdef _WIN32
         wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer) timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);   // older Windows
+#endif
         lateness.assign(kLatenessKeep, 0.0f);
     }
 
     ~Impl()
     {
+#ifdef _WIN32
         if (wake) CloseHandle(wake);
         if (timer) CloseHandle(timer);
+#endif
     }
 
     void set_error(const std::string& text)
@@ -216,7 +231,15 @@ struct App::Impl {
             std::lock_guard<std::mutex> lock(pace_m);
             t_queue_max = std::max(t_queue_max, depth);
         }
+#ifdef _WIN32
         SetEvent(wake);
+#else
+        {
+            std::lock_guard<std::mutex> lk(wake_m);
+            wake_flag = true;
+        }
+        wake_cv.notify_all();
+#endif
     }
 
     // --- decoding (decode thread) --------------------------------------------------
@@ -238,14 +261,17 @@ struct App::Impl {
                         queue.pop_front();
                         return true;
                     }
+#ifdef _WIN32
                     // A high-resolution timer: condition-variable timeouts overshoot by milliseconds.
                     LARGE_INTEGER rel;
                     int64_t wait_100ns = std::chrono::duration_cast<std::chrono::nanoseconds>(due - now).count() / 100;
                     rel.QuadPart = -std::max<int64_t>(1, wait_100ns);
                     SetWaitableTimer(timer, &rel, 0, nullptr, nullptr, FALSE);
+#endif
                     timed = true;
                 }
             }
+#ifdef _WIN32
             // A new frame, a mode change or stop signals `wake`.
             if (timed) {
                 HANDLE both[2] = {wake, timer};
@@ -253,6 +279,15 @@ struct App::Impl {
             } else {
                 WaitForSingleObject(wake, INFINITE);
             }
+#else
+            {
+                std::unique_lock<std::mutex> lock(wake_m);
+                auto ready = [&] { return wake_flag || stopping(); };
+                if (timed) wake_cv.wait_until(lock, due, ready);
+                else wake_cv.wait(lock, ready);
+                wake_flag = false;
+            }
+#endif
         }
     }
 
@@ -542,7 +577,15 @@ struct App::Impl {
             logf("stream ended: %s", text.c_str());
         }
         workers_stop.store(true);
+#ifdef _WIN32
         SetEvent(wake);
+#else
+        {
+            std::lock_guard<std::mutex> lk(wake_m);
+            wake_flag = true;
+        }
+        wake_cv.notify_all();
+#endif
         cmd_cv.notify_all();
         decode_thread.join();
         status_thread.join();
@@ -613,7 +656,15 @@ void App::stop()
     if (!d.running.load() && !d.session.joinable()) return;
     d.recorder.stop("the source disconnected");
     d.stop_flag.store(true);
+#ifdef _WIN32
     SetEvent(d.wake);
+#else
+    {
+        std::lock_guard<std::mutex> lk(d.wake_m);
+        d.wake_flag = true;
+    }
+    d.wake_cv.notify_all();
+#endif
     d.cmd_cv.notify_all();
     if (d.session.joinable()) d.session.join();
     d.audio.stop_session();
@@ -737,7 +788,15 @@ void App::set_latency(Latency latency)
     impl_->latency.store(mode);
     static const int kFloor[3] = {40, 60, 120};
     impl_->audio.set_auto_floor_ms(kFloor[mode]);
+#ifdef _WIN32
     if (impl_->wake) SetEvent(impl_->wake);   // re-time a frame that is waiting
+#else
+    {
+        std::lock_guard<std::mutex> lk(impl_->wake_m);
+        impl_->wake_flag = true;
+    }
+    impl_->wake_cv.notify_all();   // re-time a frame that is waiting
+#endif
 }
 
 App::Latency App::latency() const

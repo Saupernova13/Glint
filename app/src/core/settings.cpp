@@ -1,5 +1,8 @@
 #include "settings.h"
 #include "winutil.h"
+#ifdef __ANDROID__
+#include "android_platform.h"
+#endif
 
 #include <cctype>
 #include <cerrno>
@@ -9,6 +12,10 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#ifdef __ANDROID__
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
 
 namespace glint {
 
@@ -44,19 +51,36 @@ namespace {
 
 bool dir_exists(const std::wstring& path)
 {
+#ifdef _WIN32
     DWORD a = GetFileAttributesW(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(narrow(path).c_str(), &st) == 0 && (st.st_mode & S_IFDIR);
+#endif
 }
 
 // CreateDirectoryW for each missing level.
 void make_dirs(const std::wstring& path)
 {
+#ifdef _WIN32
     if (path.empty() || dir_exists(path)) return;
     size_t cut = path.find_last_of(L"\\/");
     if (cut != std::wstring::npos && cut > 0) make_dirs(path.substr(0, cut));
     CreateDirectoryW(path.c_str(), nullptr);
+#else
+    std::string p = narrow(path);
+    if (p.empty() || dir_exists(path)) return;
+    size_t cut = p.find_last_of('/');
+    if (cut != std::string::npos && cut > 0) make_dirs(widen(p.substr(0, cut)));
+    mkdir(p.c_str(), 0700);
+#endif
 }
 
+#ifndef _WIN32
+// Not needed off Windows: neither the old name nor its Win32 copying helpers.
+void migrate_from_screenlink(const std::wstring&, const std::wstring&) {}
+#else
 // First run after the rename: bring the old *.conf files over.
 void migrate_from_screenlink(const std::wstring& base, const std::wstring& target)
 {
@@ -72,6 +96,7 @@ void migrate_from_screenlink(const std::wstring& base, const std::wstring& targe
     } while (FindNextFileW(h, &fd));
     FindClose(h);
 }
+#endif
 
 std::string trim(const std::string& s)
 {
@@ -193,7 +218,11 @@ bool load_conf(const std::string& dir, const char* name, const char* header, Con
 {
     conf.name = name;
     conf.warnings = &warnings;
+#ifdef _WIN32
     FILE* f = _wfopen(widen(dir + "\\" + name).c_str(), L"rb");
+#else
+    FILE* f = std::fopen((dir + "/" + name).c_str(), "rb");
+#endif
     if (!f) return false;
     std::string text;
     char buf[8192];
@@ -264,6 +293,7 @@ bool parse_preset(const std::string& line, PicturePreset& preset)
 
 bool write_atomic(const std::string& dir, const char* name, const std::string& text, std::string& error)
 {
+#ifdef _WIN32
     std::wstring path = widen(dir + "\\" + name);
     std::wstring tmp = path + L".tmp";
     FILE* f = _wfopen(tmp.c_str(), L"wb");
@@ -278,6 +308,22 @@ bool write_atomic(const std::string& dir, const char* name, const std::string& t
         DeleteFileW(tmp.c_str());
         error = std::string("Could not save ") + name + ".";
     }
+#else
+    std::string path = dir + "/" + name;
+    std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    bool ok = f != nullptr;
+    if (ok) {
+        ok = std::fwrite(text.data(), 1, text.size(), f) == text.size();
+        ok = std::fflush(f) == 0 && ok;
+        ok = std::fclose(f) == 0 && ok;
+    }
+    if (ok) ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) {
+        std::remove(tmp.c_str());
+        error = std::string("Could not save ") + name + ".";
+    }
+#endif
     return ok;
 }
 
@@ -293,6 +339,7 @@ std::string strip_chars(const std::string& s, const char* chars)
 
 std::string settings_dir()
 {
+#ifdef _WIN32
     std::string custom = env_utf8(L"GLINT_SETTINGS_DIR");
     if (!custom.empty()) {
         make_dirs(widen(custom));
@@ -309,6 +356,16 @@ std::string settings_dir()
     std::call_once(once, [&] { migrate_from_screenlink(base, dir); });
     make_dirs(dir);
     return narrow(dir);
+#else
+    const char* custom = std::getenv("GLINT_SETTINGS_DIR");
+    if (custom && *custom) {
+        make_dirs(widen(custom));
+        return custom;
+    }
+    std::string dir = android::files_dir() + "/Glint";
+    make_dirs(widen(dir));
+    return dir;
+#endif
 }
 
 void load_settings(AppSettings& s, std::vector<std::string>& warnings)

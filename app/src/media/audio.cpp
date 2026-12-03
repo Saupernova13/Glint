@@ -2,10 +2,15 @@
 #include "log.h"
 #include "winutil.h"
 
+#ifdef _WIN32
 #include <tlhelp32.h>
 
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
+#else
+#include <aaudio/AAudio.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +24,7 @@ namespace glint {
 
 // --- SDL audio subsystem ------------------------------------------------------------
 
+#ifdef _WIN32
 namespace {
 std::mutex g_sdl_mutex;
 int g_sdl_refs = 0;
@@ -62,6 +68,28 @@ int process_thread_count()
     CloseHandle(snap);
     return count;
 }
+#else
+// Android: AAudio needs no subsystem; the refcount calls stay for the shared
+// interface (the viewer's player also calls them).
+bool sdl_audio_acquire(std::string&) { return true; }
+void sdl_audio_release() {}
+
+int process_thread_count()
+{
+    FILE* f = std::fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    int count = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, "Threads:", 8) == 0) {
+            count = std::atoi(line + 8);
+            break;
+        }
+    }
+    std::fclose(f);
+    return count;
+}
+#endif
 
 // --- player ---------------------------------------------------------------------------
 
@@ -102,7 +130,11 @@ struct AudioPlayer::Impl {
     std::atomic<bool> streaming{false};
     std::atomic<bool> net_stop{false};
     std::thread net;
+#ifdef _WIN32
     SDL_AudioDeviceID dev = 0;
+#else
+    AAudioStream* dev = nullptr;
+#endif
     std::string url;
     int rate = 48000;
     int channels = 2;
@@ -179,10 +211,24 @@ struct AudioPlayer::Impl {
         count += frames;
     }
 
+#ifdef _WIN32
     static void SDLCALL callback(void* user, Uint8* stream, int len)
     {
         ((Impl*)user)->fill((float*)stream, (size_t)len / (2 * sizeof(float)));
     }
+#else
+    static aaudio_data_callback_result_t data_callback(AAudioStream*, void* user, void* audio, int32_t frames)
+    {
+        ((Impl*)user)->fill((float*)audio, (size_t)frames);
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+
+    static void error_callback(AAudioStream*, void* user, aaudio_result_t error)
+    {
+        Impl* d = (Impl*)user;
+        d->set_info("Audio device failed", "The sound device stopped (" + std::to_string((int)error) + ").");
+    }
+#endif
 
     void fill(float* out, size_t n)
     {
@@ -313,7 +359,9 @@ struct AudioPlayer::Impl {
 
     void network_loop()
     {
+#ifdef _WIN32
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
         const size_t in_frame = (size_t)channels * (sample == Sample::S16 ? 2 : 4);
         std::vector<uint8_t> carry;
         std::vector<float> stereo;
@@ -571,6 +619,7 @@ bool AudioPlayer::start_session(const std::string& url, const StreamConfig& conf
     d.channels = config.audio_channels;
     d.url = url;
 
+#ifdef _WIN32
     std::string error;
     if (!sdl_audio_acquire(error)) {
         d.set_info("Audio unavailable", "Sound output could not start: " + error);
@@ -600,6 +649,37 @@ bool AudioPlayer::start_session(const std::string& url, const StreamConfig& conf
         SDL_free(dev_name);
     }
 #endif
+#else
+    {
+        AAudioStreamBuilder* builder = nullptr;
+        aaudio_result_t r = AAudio_createStreamBuilder(&builder);
+        bool ok = r == AAUDIO_OK && builder;
+        if (ok) {
+            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+            AAudioStreamBuilder_setSampleRate(builder, d.rate);
+            AAudioStreamBuilder_setChannelCount(builder, 2);
+            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+            AAudioStreamBuilder_setDataCallback(builder, &Impl::data_callback, &d);
+            AAudioStreamBuilder_setErrorCallback(builder, &Impl::error_callback, &d);
+            r = AAudioStreamBuilder_openStream(builder, &d.dev);
+            ok = r == AAUDIO_OK && d.dev;
+        }
+        if (builder) AAudioStreamBuilder_delete(builder);
+        if (!ok) {
+            d.dev = nullptr;
+            d.set_info("Audio device failed", "The sound device could not be opened.");
+            return false;
+        }
+    }
+    // ~10.7 ms like the desktop build: two bursts, which is also the minimum
+    // in AAudio's low-latency path.
+    int32_t burst = AAudioStream_getFramesPerBurst(d.dev);
+    d.device_frames = burst > 0 ? burst : 512;
+    AAudioStream_setBufferSizeInFrames(d.dev, d.device_frames * 2);
+    std::string name = "AAudio (low latency)";
+#endif
     {
         std::lock_guard<std::mutex> rl(d.ring_mutex);
         d.cap = (size_t)(d.rate * kRingSeconds);
@@ -616,7 +696,11 @@ bool AudioPlayer::start_session(const std::string& url, const StreamConfig& conf
     d.net_stop.store(false);
     d.net = std::thread([&d] { d.network_loop(); });
     d.active.store(true);
+#ifdef _WIN32
     SDL_PauseAudioDevice(d.dev, 0);
+#else
+    AAudioStream_requestStart(d.dev);
+#endif
     return true;
 }
 
@@ -628,9 +712,15 @@ void AudioPlayer::stop_session()
     d.net_stop.store(true);
     if (d.net.joinable()) d.net.join();
     if (d.dev) {
+#ifdef _WIN32
         SDL_CloseAudioDevice(d.dev);   // waits for a running callback
         d.dev = 0;
         sdl_audio_release();
+#else
+        AAudioStream_requestStop(d.dev);
+        AAudioStream_close(d.dev);   // waits for a running callback
+        d.dev = nullptr;
+#endif
     }
     {
         std::lock_guard<std::mutex> rl(d.ring_mutex);
