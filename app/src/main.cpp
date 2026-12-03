@@ -6320,6 +6320,7 @@ static bool g_android_size_logged = false;
 static bool g_android_back_consumed = false;
 static float g_android_pinch_span = 0.0f;
 static int32_t g_android_finger = -1;   // pointer id of the finger that moves the ImGui pointer
+static bool g_android_picture_logged = false;   // the first picture shown, once per activity
 static std::chrono::steady_clock::time_point g_android_last_frame{};
 static glint::AppSettings g_android_saved;   // what is on disk
 static double g_android_dirty_since = -1.0;
@@ -6755,7 +6756,15 @@ static void android_one_frame()
     process_viewer_texture();
     picture_update();
     auto frame = g_app.take_frame(g_frame_seen);
-    if (frame && frame->width > 0 && frame->height > 0) present_picture(g_texture, *frame, g_app);
+    if (frame && frame->width > 0 && frame->height > 0) {
+        present_picture(g_texture, *frame, g_app);
+        if (!g_android_picture_logged) {
+            g_android_picture_logged = true;
+            static const char* kFormats[] = {"RGBA", "NV12", "I420"};
+            glint::logf("android: first picture on screen, %dx%d %s, texture %s", frame->width, frame->height,
+                        kFormats[(int)frame->format], g_texture.descriptor ? "ready" : "missing");
+        }
+    }
 
     ImGui_ImplVulkan_NewFrame();
     ImGui::NewFrame();
@@ -6795,6 +6804,7 @@ extern "C" void android_main(struct android_app* state)
     g_android_back_consumed = false;
     g_android_pinch_span = 0.0f;
     g_android_finger = -1;
+    g_android_picture_logged = false;
     g_SwapChainRebuild = false;
 
     state->onAppCmd = android_handle_cmd;

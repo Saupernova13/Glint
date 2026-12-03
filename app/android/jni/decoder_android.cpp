@@ -328,6 +328,11 @@ struct H264Decoder::Impl {
     bool hardware_active = false;
     int gpu_failures = 0;
     bool layout_error_logged = false;
+    // Silent outcomes made visible in the log, once each per codec.
+    bool csd_wait_logged = false;      // keyframes arrive without SPS/PPS
+    int queued_without_picture = 0;    // access units in since the last picture out
+    bool stall_logged = false;
+    bool first_picture_logged = false;
 
     // How long to wait for the picture of the access unit just queued. Most
     // decoders have it within a few milliseconds in low-latency mode; without
@@ -357,6 +362,10 @@ struct H264Decoder::Impl {
         layout = PlaneLayout{};
         hardware_active = false;
         layout_error_logged = false;
+        csd_wait_logged = false;
+        queued_without_picture = 0;
+        stall_logged = false;
+        first_picture_logged = false;
     }
 
     bool open(std::string& error, bool prefer_hw)
@@ -615,7 +624,13 @@ struct H264Decoder::Impl {
             return false;
         }
         if (waiting_csd) {
-            if (!pull_csd(data, size)) return false;   // not a keyframe yet: nothing to show, not an error
+            if (!pull_csd(data, size)) {   // not a keyframe yet: nothing to show, not an error
+                if (!csd_wait_logged && has_idr(data, size)) {
+                    csd_wait_logged = true;
+                    logf("video: a keyframe came without SPS/PPS; the decoder waits for one with them");
+                }
+                return false;
+            }
             if (!configure_and_start(data, size, error)) {
                 if (hw) gpu_failures++;
                 return false;
@@ -663,6 +678,16 @@ struct H264Decoder::Impl {
             return false;
         }
         if (!drain_outputs(picture, produced, error, produced ? 0 : kOutputWaitUs)) return false;
+        if (produced) {
+            queued_without_picture = 0;
+            if (!first_picture_logged) {
+                first_picture_logged = true;
+                logf("video: first picture from the decoder, %dx%d", picture.width, picture.height);
+            }
+        } else if (++queued_without_picture == 120 && !stall_logged) {
+            stall_logged = true;
+            logf("video: the decoder has taken 120 access units without giving a picture back");
+        }
         return produced;
     }
 
