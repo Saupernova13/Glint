@@ -16,7 +16,8 @@ std::string files_dir();
 // "Android 14 (API 34)" style string for the log and the about box.
 std::string os_description();
 
-// The main loop's looper, woken when the dialog answers.
+// The main loop's looper, woken when the dialog answers; nullptr when the
+// activity ends. Also forgets a dialog left open by the previous activity.
 void set_looper(ALooper* looper);
 
 // Opens the platform text dialog (GlintActivity.promptText) and returns at
