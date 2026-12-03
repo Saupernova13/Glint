@@ -10,7 +10,10 @@
     <uses-feature android:name="android.hardware.vulkan.compute" android:required="false" />
 
     <application android:label="Glint" android:hasCode="true" android:allowBackup="true"
-                 android:debuggable="true">
+                 android:debuggable="true"
+                 android:icon="@mipmap/ic_launcher"
+                 android:roundIcon="@mipmap/ic_launcher_round"
+                 android:theme="@style/Theme.Glint">
         <activity android:name=".GlintActivity"
             android:exported="true"
             android:launchMode="singleTask"

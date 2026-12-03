@@ -1,7 +1,8 @@
 # Builds Glint for Android (arm64-v8a) on a Windows PC with the Android SDK:
 # curl for arm64 (static, HTTP only), the native library through ndk-build,
-# GlintActivity.java through javac + d8, and the APK through aapt2, zipalign
-# and apksigner with a local debug key. Output: app/build/android/Glint-android.apk.
+# GlintActivity.java through javac + d8, the resources (launcher icon, theme)
+# and the APK through aapt2, zipalign and apksigner with a local debug key.
+# Output: app/build/android/Glint-android.apk.
 #
 # Usage:
 #   powershell -File app/android/build_android.ps1 [-RebuildDeps] [-RebuildNative]
@@ -137,10 +138,17 @@ $unaligned = Join-Path $build "Glint-unaligned.apk"
 $aligned = Join-Path $build "Glint-aligned.apk"
 $apk = Join-Path $build "Glint-android.apk"
 
+$aapt2 = Join-Path $bt "aapt2.exe"
+$resZip = Join-Path $build "res.zip"
+Write-Host "Compiling resources (launcher icon, theme)..."
+Remove-Item $resZip -ErrorAction SilentlyContinue
+& $aapt2 compile --dir (Join-Path $proj "res") -o $resZip
+if ($LASTEXITCODE -ne 0) { Fail "aapt2 compile failed" }
+
 Write-Host "Linking resources..."
-& (Join-Path $bt "aapt2.exe") link -o $base -I $androidJar `
+& $aapt2 link -o $base -I $androidJar `
     --manifest (Join-Path $proj "AndroidManifest.xml") `
-    --min-sdk-version 26 --target-sdk-version 35
+    --min-sdk-version 26 --target-sdk-version 35 $resZip
 if ($LASTEXITCODE -ne 0) { Fail "aapt2 link failed" }
 
 Write-Host "Adding classes.dex and libglint.so..."
@@ -173,7 +181,7 @@ Write-Host "Signing..."
 & (Join-Path $bt "apksigner.bat") sign --ks $ks --ks-pass pass:android --key-pass pass:android --out $apk $aligned
 if ($LASTEXITCODE -ne 0) { Fail "apksigner failed" }
 
-Remove-Item $base, $unaligned, $aligned -ErrorAction SilentlyContinue
+Remove-Item $base, $unaligned, $aligned, $resZip -ErrorAction SilentlyContinue
 Write-Host ""
 Write-Host "Done: $apk" -ForegroundColor Green
 Write-Host "Install: adb install -r `"$apk`"   (or copy it to the device)"

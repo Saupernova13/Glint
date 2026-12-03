@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Glint bolt (tools/make_brand.py, BOLT) for an adaptive icon layer:
+     108 dp canvas, bolt 46 dp tall and centred, inside the 66 dp safe zone,
+     the same share of the visible 72 dp tile as on the desktop icon (64 %). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M50.73,31.00 L65.37,31.00 L55.29,46.31 L68.43,46.31 L42.86,77.00 L50.85,54.99 L39.57,54.99 Z" />
+</vector>

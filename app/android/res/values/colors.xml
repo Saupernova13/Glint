@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="glint_icon_background">#000000</color>
+    <!-- The dark theme's panel colour (main.cpp kDark.panel): the first frame
+         and the splash screen match what the app then draws. -->
+    <color name="glint_window_background">#09090B</color>
+</resources>
