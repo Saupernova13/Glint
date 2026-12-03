@@ -70,4 +70,5 @@ from a recording on the PC, and the tablet can connect to it over the LAN.
   (`files/Glint/glint.log`, pull with `adb shell run-as za.co.raavivi.glint
   cat files/Glint/glint.log`) says what the decoder reported.
 - Backgrounding the app stops the session (the console streams to one viewer
-  at a time, so it does not keep a dead stream running).
+  at a time, so it does not keep a dead stream running); coming back to the
+  app reconnects to the same console.
