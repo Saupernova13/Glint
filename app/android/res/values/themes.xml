@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Full screen, no action bar, dark: the native code draws the whole window.
+         Dialogs (the console address) take the Material dark look from it. -->
+    <style name="Theme.Glint" parent="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@color/glint_window_background</item>
+    </style>
+</resources>
