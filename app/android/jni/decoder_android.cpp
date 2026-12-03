@@ -85,6 +85,112 @@ bool is_semiplanar_format(int32_t color)
 }
 
 // A usable 8-bit 4:2:0 description, or false.
+// Bit reader over a NAL unit's payload (emulation-prevention bytes dropped).
+struct SpsBits {
+    std::vector<uint8_t> d;
+    size_t pos = 0;
+    bool bad = false;
+    SpsBits(const uint8_t* p, size_t n)
+    {
+        for (size_t i = 0; i < n; i++) {
+            if (i >= 2 && p[i] == 3 && p[i - 1] == 0 && p[i - 2] == 0) continue;
+            d.push_back(p[i]);
+        }
+    }
+    uint32_t u(int bits)
+    {
+        uint32_t v = 0;
+        for (int i = 0; i < bits; i++) {
+            if (pos >= d.size() * 8) {
+                bad = true;
+                return 0;
+            }
+            v = v << 1 | ((d[pos / 8] >> (7 - pos % 8)) & 1);
+            pos++;
+        }
+        return v;
+    }
+    uint32_t ue()
+    {
+        int zeros = 0;
+        while (!bad && u(1) == 0 && zeros < 32) zeros++;
+        return zeros ? ((1u << zeros) - 1 + u(zeros)) : 0;
+    }
+    int32_t se()
+    {
+        uint32_t k = ue();
+        return (k & 1) ? (int32_t)((k + 1) / 2) : -(int32_t)(k / 2);
+    }
+};
+
+// The displayed picture size from an SPS NAL unit (header byte included):
+// coded macroblocks minus the frame cropping (H.264 7.3.2.1.1, 7.4.2.1.1).
+bool sps_picture_size(const uint8_t* nal, size_t len, int& width, int& height)
+{
+    if (len < 4 || (nal[0] & 0x1f) != 7) return false;
+    SpsBits s(nal + 1, len - 1);
+    uint32_t profile = s.u(8);
+    s.u(16);   // constraint flags, level
+    s.ue();    // seq_parameter_set_id
+    uint32_t chroma_format = 1;
+    bool separate_planes = false;
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 ||
+        profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 ||
+        profile == 135) {
+        chroma_format = s.ue();
+        if (chroma_format == 3) separate_planes = s.u(1) != 0;
+        s.ue();   // bit_depth_luma_minus8
+        s.ue();   // bit_depth_chroma_minus8
+        s.u(1);   // qpprime_y_zero_transform_bypass_flag
+        if (s.u(1)) {   // seq_scaling_matrix_present_flag: skip the lists
+            int lists = chroma_format != 3 ? 8 : 12;
+            for (int i = 0; i < lists && !s.bad; i++) {
+                if (!s.u(1)) continue;
+                int size = i < 6 ? 16 : 64, last = 8, next = 8;
+                for (int j = 0; j < size && !s.bad; j++) {
+                    if (next != 0) next = (last + s.se() + 256) % 256;
+                    last = next == 0 ? last : next;
+                }
+            }
+        }
+    }
+    s.ue();   // log2_max_frame_num_minus4
+    uint32_t poc_type = s.ue();
+    if (poc_type == 0) {
+        s.ue();
+    } else if (poc_type == 1) {
+        s.u(1);
+        s.se();
+        s.se();
+        uint32_t cycle = s.ue();
+        for (uint32_t i = 0; i < cycle && i < 256 && !s.bad; i++) s.se();
+    }
+    s.ue();   // max_num_ref_frames
+    s.u(1);   // gaps_in_frame_num_value_allowed_flag
+    uint32_t mbs_w = s.ue() + 1;
+    uint32_t map_units_h = s.ue() + 1;
+    bool frame_mbs_only = s.u(1) != 0;
+    if (!frame_mbs_only) s.u(1);   // mb_adaptive_frame_field_flag
+    s.u(1);                        // direct_8x8_inference_flag
+    uint32_t crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;
+    if (s.u(1)) {
+        crop_l = s.ue();
+        crop_r = s.ue();
+        crop_t = s.ue();
+        crop_b = s.ue();
+    }
+    if (s.bad || mbs_w > 1024 || map_units_h > 1024) return false;
+    uint32_t chroma_type = separate_planes ? 0 : chroma_format;
+    uint32_t unit_x = chroma_type == 1 || chroma_type == 2 ? 2 : 1;
+    uint32_t unit_y = (chroma_type == 1 ? 2 : 1) * (frame_mbs_only ? 1 : 2);
+    int64_t w = (int64_t)mbs_w * 16 - (int64_t)unit_x * (crop_l + crop_r);
+    int64_t h = (int64_t)map_units_h * 16 * (frame_mbs_only ? 1 : 2) - (int64_t)unit_y * (crop_t + crop_b);
+    if (w <= 0 || h <= 0) return false;
+    width = (int)w;
+    height = (int)h;
+    return true;
+}
+
 bool layout_from_image_data(const MediaImage2Data& img, PlaneLayout& out)
 {
     if (img.type != 1 || img.num_planes != 3) return false;
@@ -308,8 +414,23 @@ struct H264Decoder::Impl {
             error = "Waiting for a keyframe with SPS/PPS.";
             return false;
         }
+        // Width and height are required for a video decoder (MediaFormat's
+        // contract; the OMX path, ACodec, refuses to configure without them,
+        // and Codec2 sizes its buffers from them). The SPS has them.
+        int w = 0, h = 0;
+        bool from_sps = csd0.size() > 4 && sps_picture_size(csd0.data() + 4, csd0.size() - 4, w, h);
+        if (!from_sps) {
+            w = 1920;
+            h = 1080;
+        }
+        // Room for a keyframe: an access unit larger than the input buffer is
+        // lost, and every picture after it smears until the next keyframe.
+        int32_t max_input = std::max(2 * 1024 * 1024, w * h * 3 / 2);
         configure_fmt = AMediaFormat_new();
         AMediaFormat_setString(configure_fmt, "mime", "video/avc");
+        AMediaFormat_setInt32(configure_fmt, "width", w);
+        AMediaFormat_setInt32(configure_fmt, "height", h);
+        AMediaFormat_setInt32(configure_fmt, "max-input-size", max_input);
         AMediaFormat_setBuffer(configure_fmt, "csd-0", csd0.data(), csd0.size());
         AMediaFormat_setBuffer(configure_fmt, "csd-1", csd1.data(), csd1.size());
         // A live stream: ask for pictures as soon as they decode instead of
@@ -334,6 +455,8 @@ struct H264Decoder::Impl {
         started = true;
         waiting_csd = false;
         hardware_active = hw;
+        logf("video: %s configured for %dx%d (%s), max input %d bytes", desc.c_str(), w, h,
+             from_sps ? "from the SPS" : "SPS unreadable, assumed", (int)max_input);
         return true;
     }
 
@@ -511,8 +634,9 @@ struct H264Decoder::Impl {
                 uint8_t* buf = AMediaCodec_getInputBuffer(codec, (size_t)ib, &cap);
                 if (!buf || size > cap) {
                     AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, 0, 0, 0);   // give the slot back empty
-                    error = !buf ? "Could not get the decoder's input buffer."
-                                 : "An access unit is larger than the decoder's input buffer.";
+                    error = !buf ? std::string("Could not get the decoder's input buffer.")
+                                 : "An access unit of " + std::to_string(size) + " bytes is larger than the decoder's " +
+                                       std::to_string(cap) + "-byte input buffer.";
                     if (hw) gpu_failures++;
                     return false;
                 }
