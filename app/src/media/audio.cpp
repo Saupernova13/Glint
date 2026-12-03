@@ -135,6 +135,7 @@ struct AudioPlayer::Impl {
 #else
     AAudioStream* dev = nullptr;
     size_t callback_chunk = 512;            // most frames per fill(): what scratch is sized for
+    std::atomic<bool> device_lost{false};   // AAudio dropped the stream (headphones, Bluetooth)
 #endif
     std::string url;
     int rate = 48000;
@@ -235,10 +236,62 @@ struct AudioPlayer::Impl {
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
+    // On AAudio's own thread, which must not close the stream: the network
+    // thread reopens it on the new route (headphones in or out, Bluetooth).
     static void error_callback(AAudioStream*, void* user, aaudio_result_t error)
     {
         Impl* d = (Impl*)user;
-        d->set_info("Audio device failed", "The sound device stopped (" + std::to_string((int)error) + ").");
+        d->device_lost.store(true);
+        logf("audio: output stream lost (%d); reopening it", (int)error);
+    }
+
+    // The output stream: float stereo at the stream's rate, low latency, two
+    // bursts of buffer (about 10.7 ms, as on the desktop). Not started.
+    bool open_device()
+    {
+        AAudioStreamBuilder* builder = nullptr;
+        AAudioStream* stream = nullptr;
+        aaudio_result_t r = AAudio_createStreamBuilder(&builder);
+        if (r == AAUDIO_OK && builder) {
+            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
+            AAudioStreamBuilder_setSampleRate(builder, rate);
+            AAudioStreamBuilder_setChannelCount(builder, 2);
+            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
+            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
+            AAudioStreamBuilder_setDataCallback(builder, &Impl::data_callback, this);
+            AAudioStreamBuilder_setErrorCallback(builder, &Impl::error_callback, this);
+            r = AAudioStreamBuilder_openStream(builder, &stream);
+        }
+        if (builder) AAudioStreamBuilder_delete(builder);
+        if (r != AAUDIO_OK || !stream) {
+            logf("audio: could not open the output stream (%d)", (int)r);
+            return false;
+        }
+        int32_t burst = AAudioStream_getFramesPerBurst(stream);
+        if (burst > 0) AAudioStream_setBufferSizeInFrames(stream, burst * 2);
+        dev = stream;
+        return true;
+    }
+
+    void close_device()
+    {
+        if (!dev) return;
+        AAudioStream_requestStop(dev);
+        AAudioStream_close(dev);   // waits for a running callback
+        dev = nullptr;
+    }
+
+    // Network thread, after the error callback: the old stream is dead.
+    void reopen_device()
+    {
+        close_device();
+        if (open_device() && AAudioStream_requestStart(dev) == AAUDIO_OK) {
+            logf("audio: output stream reopened");
+        } else {
+            close_device();
+            set_info("Audio device failed", "The sound device stopped and could not be reopened.");
+        }
     }
 #endif
 
@@ -395,6 +448,9 @@ struct AudioPlayer::Impl {
             uint64_t media_frames = 0;
 
             auto on_packet = [&](const uint8_t* data, size_t len, uint32_t) {
+#ifndef _WIN32
+                if (device_lost.exchange(false)) reopen_device();
+#endif
                 Clock::time_point now = Clock::now();
                 streaming.store(true);
                 // Raw bytes to stereo float; a frame split across packets waits for the rest.
@@ -662,36 +718,17 @@ bool AudioPlayer::start_session(const std::string& url, const StreamConfig& conf
     }
 #endif
 #else
-    {
-        AAudioStreamBuilder* builder = nullptr;
-        aaudio_result_t r = AAudio_createStreamBuilder(&builder);
-        bool ok = r == AAUDIO_OK && builder;
-        if (ok) {
-            AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
-            AAudioStreamBuilder_setSampleRate(builder, d.rate);
-            AAudioStreamBuilder_setChannelCount(builder, 2);
-            AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
-            AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
-            AAudioStreamBuilder_setSharingMode(builder, AAUDIO_SHARING_MODE_SHARED);
-            AAudioStreamBuilder_setDataCallback(builder, &Impl::data_callback, &d);
-            AAudioStreamBuilder_setErrorCallback(builder, &Impl::error_callback, &d);
-            r = AAudioStreamBuilder_openStream(builder, &d.dev);
-            ok = r == AAUDIO_OK && d.dev;
-        }
-        if (builder) AAudioStreamBuilder_delete(builder);
-        if (!ok) {
-            d.dev = nullptr;
-            d.set_info("Audio device failed", "The sound device could not be opened.");
-            return false;
-        }
+    d.device_lost.store(false);
+    if (!d.open_device()) {
+        d.set_info("Audio device failed", "The sound device could not be opened.");
+        return false;
     }
     // ~10.7 ms like the desktop build: two bursts, which is also the minimum
     // in AAudio's low-latency path. Scratch (below) is sized for one burst per
-    // fill(), and the callback never hands fill() more.
+    // fill(), and the callback never hands fill() more, even after a reopen.
     int32_t burst = AAudioStream_getFramesPerBurst(d.dev);
     d.device_frames = burst > 0 ? burst : 512;
     d.callback_chunk = (size_t)d.device_frames;
-    AAudioStream_setBufferSizeInFrames(d.dev, d.device_frames * 2);
     std::string name = "AAudio (low latency)";
 #endif
     {
@@ -731,9 +768,7 @@ void AudioPlayer::stop_session()
         d.dev = 0;
         sdl_audio_release();
 #else
-        AAudioStream_requestStop(d.dev);
-        AAudioStream_close(d.dev);   // waits for a running callback
-        d.dev = nullptr;
+        d.close_device();
 #endif
     }
     {
