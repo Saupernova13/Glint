@@ -4,28 +4,108 @@
 // Annex-B access units in, tightly packed NV12 or RGBA pictures out, so the
 // rest of the pipeline (pacing, upload_yuv, screenshots) is unchanged.
 //
+// Output buffers are read in byte-buffer mode. Where the planes sit in them
+// differs by decoder (I420 or NV12, NV21, padded strides, plane offsets), so
+// the layout comes from the "image-data" description MediaCodec publishes
+// with the output format (what MediaCodec.getOutputImage uses), and only
+// without one from the colour format, stride and slice height.
+//
 // No FFmpeg on Android: colour conversion for Output::Rgba is a copy of the
 // fixed-point kernel from decoder.cpp (yuv420_to_rgba).
 
 #include "decoder.h"
 #include "h264_util.h"
+#include "log.h"
 
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace glint {
 
 namespace {
 
-// MediaCodec colour layouts seen through the buffer API (no surface).
-enum {
-    kColorYuv420Planar = 0x11,        // I420: three planes
-    kColorYuv420SemiPlanar = 0x10,    // NV12: Y then interleaved UV
-    kColorYuv420Flexible = 0x7F420888 // modern codecs; buffer data is NV12
+// MediaCodecInfo.CodecCapabilities colour formats seen in byte-buffer mode.
+enum : int32_t {
+    kColorYuv420Planar = 19,                      // I420
+    kColorYuv420PackedPlanar = 20,                // I420
+    kColorYuv420SemiPlanar = 21,                  // NV12
+    kColorYuv420PackedSemiPlanar = 39,            // NV12
+    kColorTiYuv420PackedSemiPlanar = 0x7F000100,  // NV12
+    kColorQcomYuv420SemiPlanar = 0x7FA30C00,      // NV12
+    kColorQcomYuv420SemiPlanar32m = 0x7FA30C04,   // NV12, stride aligned to 128, rows to 32
+    kColorYuv420Flexible = 0x7F420888,            // any 4:2:0 layout: "image-data" says which
 };
+
+// The "image-data" entry of a decoder's output format: MediaImage2 from
+// frameworks/native/headers/media_plugin/media/hardware/VideoAPI.h (packed).
+#pragma pack(push, 1)
+struct MediaImage2Data {
+    uint32_t type;   // 1: YUV
+    uint32_t num_planes;
+    uint32_t width;
+    uint32_t height;
+    uint32_t bit_depth;
+    uint32_t bit_depth_allocated;
+    struct Plane {
+        uint32_t offset;   // first sample, in bytes from the start of the buffer
+        int32_t col_inc;   // bytes from one sample to the next in a row
+        int32_t row_inc;   // bytes from one row to the next
+        uint32_t horiz_subsampling;
+        uint32_t vert_subsampling;
+    } plane[4];
+};
+#pragma pack(pop)
+static_assert(sizeof(MediaImage2Data) == 104, "MediaImage2 is 104 bytes");
+
+// Where the planes of an output buffer are, before cropping.
+struct PlaneLayout {
+    size_t y = 0, u = 0, v = 0;   // first sample of each plane
+    int y_row = 0;                // bytes between luma rows
+    int c_row = 0;                // bytes between chroma rows
+    int c_col = 1;                // bytes between chroma samples: 1 planar, 2 interleaved
+    const char* source = "none";
+};
+
+bool is_planar_format(int32_t color)
+{
+    return color == kColorYuv420Planar || color == kColorYuv420PackedPlanar;
+}
+
+bool is_semiplanar_format(int32_t color)
+{
+    return color == kColorYuv420SemiPlanar || color == kColorYuv420PackedSemiPlanar ||
+           color == kColorTiYuv420PackedSemiPlanar || color == kColorQcomYuv420SemiPlanar ||
+           color == kColorQcomYuv420SemiPlanar32m;
+}
+
+// A usable 8-bit 4:2:0 description, or false.
+bool layout_from_image_data(const MediaImage2Data& img, PlaneLayout& out)
+{
+    if (img.type != 1 || img.num_planes != 3) return false;
+    if (img.bit_depth_allocated != 0 && img.bit_depth_allocated != 8) return false;
+    const MediaImage2Data::Plane y = img.plane[0];
+    const MediaImage2Data::Plane u = img.plane[1];
+    const MediaImage2Data::Plane v = img.plane[2];
+    if (y.col_inc != 1 || y.row_inc <= 0) return false;
+    if (u.col_inc != v.col_inc || (u.col_inc != 1 && u.col_inc != 2)) return false;
+    if (u.row_inc <= 0 || u.row_inc != v.row_inc) return false;
+    if (u.horiz_subsampling != 2 || u.vert_subsampling != 2 || v.horiz_subsampling != 2 || v.vert_subsampling != 2)
+        return false;
+    out.y = y.offset;
+    out.u = u.offset;
+    out.v = v.offset;
+    out.y_row = y.row_inc;
+    out.c_row = u.row_inc;
+    out.c_col = u.col_inc;
+    out.source = "image-data";
+    return true;
+}
 
 // Same fixed-point conversion as decoder.cpp's yuv420_to_rgba: BT.601 or
 // BT.709, limited or full range, bilinear chroma, left-sited.
@@ -110,7 +190,7 @@ bool picture_to_rgba(const Picture& p, std::vector<uint8_t>& rgba)
     const uint8_t* y = p.data.data();
     const uint8_t* u = y + (size_t)w * h;
     if (p.format == Picture::Format::Nv12) {
-        yuv420_to_rgba_sw(y, w, u, w, nullptr, 0, true, w, h, p.bt709, p.full_range, rgba.data());
+        yuv420_to_rgba_sw(y, w, u, 2 * ((w + 1) / 2), nullptr, 0, true, w, h, p.bt709, p.full_range, rgba.data());
     } else {   // I420, tightly packed: Y then U then V
         const uint8_t* v = u + (size_t)((w + 1) / 2) * ((h + 1) / 2);
         yuv420_to_rgba_sw(y, w, u, (w + 1) / 2, v, (w + 1) / 2, false, w, h, p.bt709, p.full_range, rgba.data());
@@ -127,18 +207,26 @@ struct H264Decoder::Impl {
     std::vector<uint8_t> csd0, csd1;
     std::string desc;
 
-    // Output geometry, refreshed on each format change.
-    int width = 0, height = 0;
-    int raw_height = 0;             // before cropping: the plane height when slice-height is missing
-    int stride = 0, slice = 0;
-    int crop_l = 0, crop_t = 0, crop_r = 0, crop_b = 0;
-    int color = kColorYuv420SemiPlanar;
+    // Output geometry and layout, refreshed on each format change.
+    bool have_format = false;
+    int width = 0, height = 0;      // the picture, after cropping
+    int crop_l = 0, crop_t = 0;
+    int32_t color = 0;
+    int32_t color_range = 0;        // MediaFormat COLOR_RANGE_*: 1 full, 2 limited, 0 unknown
+    int32_t color_standard = 0;     // MediaFormat COLOR_STANDARD_*: 1 BT.709, 2/4 BT.601, 6 BT.2020
+    PlaneLayout layout;
+    std::vector<uint8_t> nv12;      // tight NV12 before the CPU conversion (Output::Rgba)
 
     Output output = Output::Yuv;
     int last_w = 0, last_h = 0;
     bool hardware_active = false;
     int gpu_failures = 0;
-    bool failed_logged = false;
+    bool layout_error_logged = false;
+
+    // How long to wait for the picture of the access unit just queued. Most
+    // decoders have it within a few milliseconds in low-latency mode; without
+    // the wait it would come out with the next access unit, a frame late.
+    static constexpr int64_t kOutputWaitUs = 5000;
 
     ~Impl() { close_codec(); }
 
@@ -157,9 +245,12 @@ struct H264Decoder::Impl {
         waiting_csd = true;
         csd0.clear();
         csd1.clear();
-        width = height = raw_height = stride = slice = 0;
-        crop_l = crop_t = crop_r = crop_b = 0;
+        have_format = false;
+        width = height = crop_l = crop_t = 0;
+        color = color_range = color_standard = 0;
+        layout = PlaneLayout{};
         hardware_active = false;
+        layout_error_logged = false;
     }
 
     bool open(std::string& error, bool prefer_hw)
@@ -179,6 +270,10 @@ struct H264Decoder::Impl {
             }
             codec = AMediaCodec_createDecoderByType("video/avc");   // no software decoder: take the default
             hw = true;
+            if (!codec) {
+                error = "No H.264 decoder is available on this device.";
+                return false;
+            }
         }
         desc = hw ? "MediaCodec (default, usually hardware)"
                   : "MediaCodec (platform software decoder)";
@@ -242,97 +337,143 @@ struct H264Decoder::Impl {
         return true;
     }
 
+    // The picture size, crop, colour description and plane layout of the
+    // decoder's output. Logged, since it is the part that varies by device.
     void read_output_format()
     {
         AMediaFormat* fmt = AMediaCodec_getOutputFormat(codec);
         if (!fmt) return;
-        int32_t v = 0;
-        if (AMediaFormat_getInt32(fmt, "width", &v)) width = v;
-        if (AMediaFormat_getInt32(fmt, "height", &v)) height = raw_height = v;
-        if (AMediaFormat_getInt32(fmt, "stride", &v) && v > 0) stride = v;
-        if (AMediaFormat_getInt32(fmt, "slice-height", &v) && v > 0) slice = v;
-        if (AMediaFormat_getInt32(fmt, "crop-left", &v)) crop_l = v;
-        if (AMediaFormat_getInt32(fmt, "crop-top", &v)) crop_t = v;
-        if (AMediaFormat_getInt32(fmt, "crop-right", &v)) crop_r = v;
-        if (AMediaFormat_getInt32(fmt, "crop-bottom", &v)) crop_b = v;
-        if (AMediaFormat_getInt32(fmt, "color-format", &v)) color = v;
+        int32_t fw = 0, fh = 0, stride = 0, slice = 0;
+        AMediaFormat_getInt32(fmt, "width", &fw);
+        AMediaFormat_getInt32(fmt, "height", &fh);
+        AMediaFormat_getInt32(fmt, "stride", &stride);
+        AMediaFormat_getInt32(fmt, "slice-height", &slice);
+        int32_t cl = 0, ct = 0, cr = -1, cb = -1;
+        bool crop = AMediaFormat_getInt32(fmt, "crop-left", &cl) && AMediaFormat_getInt32(fmt, "crop-top", &ct) &&
+                    AMediaFormat_getInt32(fmt, "crop-right", &cr) && AMediaFormat_getInt32(fmt, "crop-bottom", &cb) &&
+                    cl >= 0 && ct >= 0 && cr >= cl && cb >= ct;
+        color = 0;
+        color_range = 0;
+        color_standard = 0;
+        AMediaFormat_getInt32(fmt, "color-format", &color);
+        AMediaFormat_getInt32(fmt, "color-range", &color_range);
+        AMediaFormat_getInt32(fmt, "color-standard", &color_standard);
+        MediaImage2Data img{};
+        void* image_data = nullptr;
+        size_t image_size = 0;
+        bool have_image = AMediaFormat_getBuffer(fmt, "image-data", &image_data, &image_size) && image_data &&
+                          image_size >= sizeof(img);
+        if (have_image) std::memcpy(&img, image_data, sizeof(img));
+        const char* text = AMediaFormat_toString(fmt);
+        logf("video: decoder output format: %s", text ? text : "(none)");
         AMediaFormat_delete(fmt);
-        if (crop_r >= crop_l && crop_r > 0) width = crop_r - crop_l + 1;
-        if (crop_b >= crop_t && crop_b > 0) height = crop_b - crop_t + 1;
-        if (stride <= 0) stride = width;
-        if (slice <= 0) slice = std::max(raw_height, height);   // the chroma plane follows the full coded height
+
+        if (fw <= 0 && have_image) fw = (int32_t)img.width;
+        if (fh <= 0 && have_image) fh = (int32_t)img.height;
+        if (crop) {
+            crop_l = cl;
+            crop_t = ct;
+            width = cr - cl + 1;
+            height = cb - ct + 1;
+        } else {
+            crop_l = crop_t = 0;
+            width = fw;
+            height = fh;
+        }
+
+        layout = PlaneLayout{};
+        if (!(have_image && layout_from_image_data(img, layout))) {
+            // No usable description: stride and slice height, by colour format.
+            if (color == kColorQcomYuv420SemiPlanar32m) {
+                if (stride <= 0) stride = (fw + 127) & ~127;
+                if (slice <= 0) slice = (fh + 31) & ~31;
+            }
+            if (stride <= 0) stride = fw;
+            if (slice <= 0) slice = fh;
+            layout.y = 0;
+            layout.y_row = stride;
+            layout.u = (size_t)stride * (size_t)slice;
+            if (is_planar_format(color)) {
+                layout.c_row = (stride + 1) / 2;
+                layout.c_col = 1;
+                layout.v = layout.u + (size_t)layout.c_row * (size_t)((slice + 1) / 2);
+                layout.source = "colour format (planar)";
+            } else {
+                layout.c_row = stride;
+                layout.c_col = 2;
+                layout.v = layout.u + 1;
+                layout.source = is_semiplanar_format(color) ? "colour format (semi-planar)"
+                                                            : "assumed semi-planar";
+            }
+        }
+        have_format = true;
+        layout_error_logged = false;
+        logf("video: decoder picture %dx%d at (%d,%d), colour format 0x%x, range %d, standard %d; "
+             "layout from %s: Y +%zu row %d, U +%zu V +%zu row %d step %d",
+             width, height, crop_l, crop_t, (unsigned)color, (int)color_range, (int)color_standard, layout.source,
+             layout.y, layout.y_row, layout.u, layout.v, layout.c_row, layout.c_col);
     }
 
-    // One access unit in (copy to the codec), everything currently decoded
-    // out. MediaCodec presents the cropped picture; the chroma plane follows
-    // the luma at slice-height rows (some codecs align that to 2K; try the
-    // documented offset first, fall back to the aligned one).
+    // One decoded buffer to a tightly packed picture: NV12 (Y, then U/V pairs,
+    // rows of 2 * ceil(w / 2) bytes) or RGBA.
     bool copy_frame(const uint8_t* buf, size_t cap, Picture& picture, std::string& error)
     {
         const int w = width, h = height;
-        if (w <= 0 || h <= 0 || stride <= 0) {
+        if (w <= 0 || h <= 0 || layout.y_row <= 0 || layout.c_row <= 0) {
             error = "The decoder reported no picture size.";
             return false;
         }
-        const int ys = stride;
-        const uint8_t* y = buf + (size_t)crop_t * ys + crop_l;
-        const bool nv12 = color != kColorYuv420Planar;
-        // The crop moves the chroma origin too: half the rows; NV12 keeps the
-        // byte column (interleaved pairs), I420 halves it.
-        size_t chroma_off = (size_t)slice * stride;
-        const size_t chroma_crop = (size_t)(crop_t / 2) * (nv12 ? ys : ys / 2) + (size_t)(nv12 ? crop_l & ~1 : crop_l / 2);
-        auto fits = [&](size_t off) {
-            return off + chroma_crop + (size_t)(h / 2) * ys + w <= cap;
-        };
-        if (!fits(chroma_off)) {
-            size_t aligned = (size_t)((slice + 2047) & ~2047) * stride;
-            if (fits(aligned)) chroma_off = aligned;
-        }
-        if (!fits(chroma_off)) {
+        const int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        const size_t y0 = layout.y + (size_t)crop_t * (size_t)layout.y_row + (size_t)crop_l;
+        const size_t c_crop = (size_t)(crop_t / 2) * (size_t)layout.c_row + (size_t)(crop_l / 2) * (size_t)layout.c_col;
+        const size_t u0 = layout.u + c_crop, v0 = layout.v + c_crop;
+        // One past the last byte read from each plane.
+        const size_t y_end = y0 + (size_t)(h - 1) * (size_t)layout.y_row + (size_t)w;
+        const size_t c_span = (size_t)(ch - 1) * (size_t)layout.c_row + (size_t)(cw - 1) * (size_t)layout.c_col + 1;
+        if (y_end > cap || u0 + c_span > cap || v0 + c_span > cap) {
+            if (!layout_error_logged) {
+                layout_error_logged = true;
+                logf("video: decoder buffer of %zu bytes is smaller than its layout (Y to %zu, U to %zu, V to %zu)",
+                     cap, y_end, u0 + c_span, v0 + c_span);
+            }
             error = "The decoder's buffer is smaller than the picture.";
             return false;
         }
-        chroma_off += chroma_crop;
+
+        std::vector<uint8_t>& out = output == Output::Rgba ? nv12 : picture.data;
+        out.resize((size_t)w * h + (size_t)cw * ch * 2);
+        uint8_t* dst = out.data();
+        for (int row = 0; row < h; row++)
+            std::memcpy(dst + (size_t)row * w, buf + y0 + (size_t)row * layout.y_row, (size_t)w);
+        uint8_t* dst_c = dst + (size_t)w * h;
+        const bool nv12_source = layout.c_col == 2 && layout.v == layout.u + 1;
+        for (int row = 0; row < ch; row++) {
+            uint8_t* d = dst_c + (size_t)row * cw * 2;
+            const uint8_t* ur = buf + u0 + (size_t)row * layout.c_row;
+            if (nv12_source) {
+                std::memcpy(d, ur, (size_t)cw * 2);
+                continue;
+            }
+            const uint8_t* vr = buf + v0 + (size_t)row * layout.c_row;
+            for (int x = 0; x < cw; x++) {
+                d[2 * x] = ur[(size_t)x * layout.c_col];
+                d[2 * x + 1] = vr[(size_t)x * layout.c_col];
+            }
+        }
 
         picture.width = w;
         picture.height = h;
-        picture.bt709 = h >= 720;
-        picture.full_range = false;
+        // The stream's own colour description when the decoder passes it on;
+        // otherwise what HD H.264 uses: BT.709, limited range.
+        picture.bt709 = color_standard == 1 || color_standard == 6 || (color_standard == 0 && h >= 720);
+        picture.full_range = color_range == 1;
         if (output == Output::Rgba) {
             picture.format = Picture::Format::Rgba;
             picture.data.resize((size_t)w * h * 4);
-            if (nv12) {
-                yuv420_to_rgba_sw(y, ys, buf + chroma_off, ys, nullptr, 0, true, w, h, picture.bt709,
-                                 picture.full_range, picture.data.data());
-            } else {
-                const uint8_t* u = buf + chroma_off;
-                const uint8_t* v = u + (size_t)(h / 2) * (stride / 2);
-                yuv420_to_rgba_sw(y, ys, u, stride / 2, v, stride / 2, false, w, h, picture.bt709,
-                                  picture.full_range, picture.data.data());
-            }
+            yuv420_to_rgba_sw(dst, w, dst_c, cw * 2, nullptr, 0, true, w, h, picture.bt709, picture.full_range,
+                              picture.data.data());
         } else {
             picture.format = Picture::Format::Nv12;
-            picture.data.resize((size_t)w * h * 3 / 2);
-            uint8_t* dst = picture.data.data();
-            for (int row = 0; row < h; row++)
-                std::memcpy(dst + (size_t)row * w, y + (size_t)row * ys, w);
-            uint8_t* dstc = dst + (size_t)w * h;
-            if (nv12) {
-                for (int row = 0; row < h / 2; row++)
-                    std::memcpy(dstc + (size_t)row * w, buf + chroma_off + (size_t)row * ys, w);
-            } else {
-                const uint8_t* u = buf + chroma_off;
-                const uint8_t* v = u + (size_t)(h / 2) * (stride / 2);
-                for (int row = 0; row < h / 2; row++) {
-                    uint8_t* dr = dstc + (size_t)row * w;
-                    const uint8_t* ur = u + (size_t)row * (stride / 2);
-                    const uint8_t* vr = v + (size_t)row * (stride / 2);
-                    for (int x = 0; x < w / 2; x++) {
-                        dr[2 * x] = ur[x];
-                        dr[2 * x + 1] = vr[x];
-                    }
-                }
-            }
         }
         last_w = w;
         last_h = h;
@@ -377,7 +518,7 @@ struct H264Decoder::Impl {
                 }
                 std::memcpy(buf, data, size);
                 int64_t us = ((int64_t)pts * 1000000LL) / 90000LL;   // 90 kHz -> microseconds
-                media_status_t st = AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, size, us, 0);
+                media_status_t st = AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, size, (uint64_t)us, 0);
                 if (st != AMEDIA_OK) {
                     error = "Could not queue the frame for decoding (" + std::to_string((int)st) + ").";
                     if (hw) gpu_failures++;
@@ -385,7 +526,7 @@ struct H264Decoder::Impl {
                 }
                 queued = true;
             } else if (ib == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
-                if (!drain_outputs(picture, produced, error)) return false;
+                if (!drain_outputs(picture, produced, error, 0)) return false;
             } else {
                 error = "The decoder rejected its input queue (" + std::to_string((int)ib) + ").";
                 if (hw) gpu_failures++;
@@ -397,17 +538,19 @@ struct H264Decoder::Impl {
             if (hw) gpu_failures++;
             return false;
         }
-        if (!drain_outputs(picture, produced, error)) return false;
+        if (!drain_outputs(picture, produced, error, produced ? 0 : kOutputWaitUs)) return false;
         return produced;
     }
 
     // Everything decoded so far out of the codec; the newest lands in
-    // `picture` (older ones are stale for a live view). False on a codec error.
-    bool drain_outputs(Picture& picture, bool& produced, std::string& error)
+    // `picture` (older ones are stale for a live view). The first dequeue may
+    // wait `first_wait_us` for a picture. False on a codec error.
+    bool drain_outputs(Picture& picture, bool& produced, std::string& error, int64_t first_wait_us)
     {
+        int64_t wait_us = first_wait_us;
         for (;;) {
             AMediaCodecBufferInfo info{};
-            ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec, &info, 0);
+            ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec, &info, wait_us);
             if (ob == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
                 read_output_format();
                 continue;
@@ -419,12 +562,14 @@ struct H264Decoder::Impl {
                 if (hw) gpu_failures++;
                 return false;
             }
+            wait_us = 0;   // a picture is out: take whatever else is ready, without waiting
             size_t cap = 0;
             uint8_t* buf = AMediaCodec_getOutputBuffer(codec, (size_t)ob, &cap);
             if (buf && info.size <= 0) {   // a flag-only buffer: nothing to show
                 AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, false);
                 continue;
             }
+            if (!have_format) read_output_format();
             bool ok = false;
             if (buf) ok = copy_frame(buf + info.offset, (size_t)info.size, picture, error);   // offset/size: the valid range
             else error = "Could not read the decoder's output buffer.";
