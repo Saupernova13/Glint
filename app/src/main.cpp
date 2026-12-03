@@ -38,6 +38,11 @@
 #include <android/configuration.h>
 #include <android/keycodes.h>
 #include <vulkan/vulkan_android.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unwind.h>
 #include "android_platform.h"
 #endif
 
@@ -6283,6 +6288,103 @@ static ANativeWindow* g_android_window = nullptr;
 static bool g_android_ready = false;   // Vulkan + ImGui are up
 static bool g_android_quit = false;
 
+// --- crash diagnostics ------------------------------------------------------
+// A native crash in a NativeActivity is otherwise a silent "keeps stopping".
+// The handler appends signal, address, module base and backtrace addresses to
+// files/Glint/crash.log (and the external dir, readable over MTP); pull it
+// with: adb shell run-as za.co.raavivi.glint cat files/Glint/crash.log
+static int g_crash_fd = -1;
+static int g_crash_fd_ext = -1;
+
+namespace {
+struct CrashTrace {
+    int fd;
+    int depth;
+};
+
+_Unwind_Reason_Code crash_trace_cb(struct _Unwind_Context* ctx, void* arg)
+{
+    CrashTrace* t = (CrashTrace*)arg;
+    uintptr_t ip = _Unwind_GetIP(ctx);
+    if (ip && t->depth < 40) {
+        char buf[32];
+        int n = std::snprintf(buf, sizeof(buf), "  %p\n", (void*)ip);
+        if (n > 0) write(t->fd, buf, (size_t)n);
+        t->depth++;
+    }
+    return t->depth < 40 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+
+void crash_handler(int sig, siginfo_t* info, void*)
+{
+    int fd = g_crash_fd >= 0 ? g_crash_fd : g_crash_fd_ext;
+    if (fd >= 0) {
+        char buf[512];
+        int n = std::snprintf(buf, sizeof(buf), "\ncrash: signal %d at %p\n", sig,
+                              info ? info->si_addr : nullptr);
+        if (n > 0) write(fd, buf, (size_t)n);
+        // The module's load base, so addresses offline can be made relative.
+        int maps = open("/proc/self/maps", O_RDONLY);
+        if (maps >= 0) {
+            char mbuf[4096];
+            ssize_t total = 0;
+            ssize_t r;
+            while (total < (ssize_t)sizeof(mbuf) - 1 && (r = read(maps, mbuf + total, sizeof(mbuf) - 1 - (size_t)total)) > 0)
+                total += r;
+            close(maps);
+            if (total > 0) {
+                mbuf[total] = 0;
+                char* line = mbuf;
+                while (line && *line) {
+                    char* nl = strchr(line, '\n');
+                    if (nl) *nl = 0;
+                    if (strstr(line, "libglint.so")) {
+                        write(fd, "module: ", 8);
+                        write(fd, line, strlen(line));
+                        write(fd, "\n", 1);
+                        if (!strstr(line, "r-xp")) break;   // prefer the executable segment line
+                    }
+                    if (!nl) break;
+                    line = nl + 1;
+                }
+            }
+        }
+        write(fd, "backtrace:\n", 11);
+        CrashTrace t{fd, 0};
+        _Unwind_Backtrace(crash_trace_cb, &t);
+        write(fd, "end\n", 4);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void crash_log_setup(struct android_app* state)
+{
+    std::string dir = glint::android::files_dir() + "/Glint";
+    mkdir(dir.c_str(), 0700);
+    g_crash_fd = open((dir + "/crash.log").c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+    if (state->activity->externalDataPath) {
+        std::string ext = std::string(state->activity->externalDataPath);
+        mkdir(ext.c_str(), 0700);
+        g_crash_fd_ext = open((ext + "/crash.log").c_str(), O_CREAT | O_WRONLY | O_APPEND, 0600);
+    }
+    static char alt_stack[32768];
+    stack_t ss{};
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa{};
+    sa.sa_sigaction = crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+}
+}  // namespace
+
 // UI scale from the display density and size: the desktop build sizes its
 // window at 1440x860 (scale 1.0); the tablet and phone versions read the same
 // at a larger scale. Denser screens get the larger of the two factors.
@@ -6305,11 +6407,13 @@ static void android_init_gui(struct android_app* state)
     int h = ANativeWindow_getHeight(g_android_window);
     if (w <= 0 || h <= 0) return;
     float scale = compute_ui_scale(state, w, h);
+    glint::logf("android: init window %dx%d scale %.2f", w, h, scale);
 
     ImVector<const char*> extensions;
     extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
     extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
     SetupVulkan(extensions);
+    glint::logf("android: vulkan instance and device up");
 
     VkAndroidSurfaceCreateInfoKHR info = {};
     info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
@@ -6318,6 +6422,7 @@ static void android_init_gui(struct android_app* state)
     VkResult err = vkCreateAndroidSurfaceKHR(g_Instance, &info, g_Allocator, &surface);
     check_vk_result(err);
     SetupVulkanWindow(&g_MainWindowData, surface, w, h);
+    glint::logf("android: swapchain up (present mode %d)", (int)g_MainWindowData.PresentMode);
 
     create_upload_resources();
 
@@ -6467,6 +6572,11 @@ static void android_one_frame()
     int fb_width = ANativeWindow_getWidth(g_android_window);
     int fb_height = ANativeWindow_getHeight(g_android_window);
     if (fb_width <= 0 || fb_height <= 0) return;
+    static bool first = true;
+    if (first) {
+        first = false;
+        glint::logf("android: first frame %dx%d", fb_width, fb_height);
+    }
     if (g_SwapChainRebuild || g_MainWindowData.Width != fb_width || g_MainWindowData.Height != fb_height) {
         ImGui_ImplVulkan_SetMinImageCount(g_MinImageCount);
         ImGui_ImplVulkanH_CreateOrResizeWindow(g_Instance, g_PhysicalDevice, g_Device, &g_MainWindowData,
@@ -6522,10 +6632,13 @@ extern "C" void android_main(struct android_app* state)
     state->onInputEvent = android_input_event;
 
     glint::android::set_app_paths(state->activity->internalDataPath);
+    crash_log_setup(state);
     g_android_activity = state->activity;
     glint::log_open(glint::settings_dir());
     glint::logf("Glint " GLINT_VERSION " starting on %s; settings in %s",
               glint::android::os_description().c_str(), glint::settings_dir().c_str());
+    glint::logf("android: paths=%s ext=%s", state->activity->internalDataPath ? state->activity->internalDataPath : "(null)",
+              state->activity->externalDataPath ? state->activity->externalDataPath : "(null)");
     glint::AppSettings settings;
     {
         std::vector<std::string> warnings;
@@ -6533,11 +6646,14 @@ extern "C" void android_main(struct android_app* state)
         for (const auto& w : warnings) glint::logf("settings: %s", w.c_str());
     }
     std::snprintf(g_shell.url, sizeof(g_shell.url), "%s", settings.console_url.c_str());
+    glint::logf("android: settings loaded (url '%s', %zu recent)", g_shell.url, g_shell.recent.size());
 
     g_texture.live = true;
     apply_settings(g_app, settings, false);
+    glint::logf("android: settings applied");
     g_app.set_frame_notify([state] { ALooper_wake(state->looper); });
     if (g_shell.url[0]) g_app.start(g_shell.url);
+    glint::logf("android: entering loop");
 
     for (;;) {
         int events = 0;

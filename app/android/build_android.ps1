@@ -103,7 +103,8 @@ if ($RebuildNative -or -not (Test-Path (Join-Path $dexOut "classes.dex"))) {
     & $javac -source 8 -target 8 -nowarn -classpath $androidJar -d $javaOut $javaSrc
     if ($LASTEXITCODE -ne 0) { Fail "javac failed" }
     Write-Host "Dexing..."
-    & (Join-Path $bt "d8.bat") --lib $androidJar --min-api 26 --output $dexOut (Join-Path $javaOut "za\co\raavivi\glint\GlintActivity.class")
+    $classes = Get-ChildItem $javaOut -Recurse -Filter *.class | ForEach-Object { $_.FullName }
+    & (Join-Path $bt "d8.bat") --lib $androidJar --min-api 26 --output $dexOut @classes
     if ($LASTEXITCODE -ne 0) { Fail "d8 failed" }
 } else {
     Write-Host "classes.dex: up to date"

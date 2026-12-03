@@ -8,7 +8,8 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003" android:required="false" />
     <uses-feature android:name="android.hardware.vulkan.compute" android:required="false" />
 
-    <application android:label="Glint" android:hasCode="true" android:allowBackup="true">
+    <application android:label="Glint" android:hasCode="true" android:allowBackup="true"
+                 android:debuggable="true">
         <activity android:name=".GlintActivity"
             android:exported="true"
             android:launchMode="singleTask"
