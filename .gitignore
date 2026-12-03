@@ -18,6 +18,13 @@ hostdata*/
 # Static FFmpeg + curl from app/build_deps.sh (sources and built libraries)
 app/deps/
 
+# Android build output (app/android/build_android.ps1)
+libs/
+app/android/obj/
+app/android/libs/
+app/android/java/out/
+app/android/java/dex/
+
 # Editor / tool state
 .claude/
 .agents/
