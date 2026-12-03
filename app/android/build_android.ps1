@@ -6,6 +6,9 @@
 # Usage:
 #   powershell -File app/android/build_android.ps1 [-RebuildDeps] [-RebuildNative]
 #
+# ndk-build runs every time and rebuilds what changed; -RebuildNative rebuilds
+# all of the native code and the Java.
+#
 # Requires: Android SDK (sdkmanager packages: ndk;29.x, cmake;3.22.1,
 # build-tools;34+, platforms;android-34+) and a JDK (JAVA_HOME or on PATH).
 
@@ -96,7 +99,10 @@ $stamp = Get-Date
 $javaSrc = Join-Path $proj "java\za\co\raavivi\glint\GlintActivity.java"
 $javaOut = Join-Path $proj "java\out"
 $dexOut = Join-Path $proj "java\dex"
-if ($RebuildNative -or -not (Test-Path (Join-Path $dexOut "classes.dex"))) {
+$dexFile = Join-Path $dexOut "classes.dex"
+$javaStale = -not (Test-Path $dexFile)
+if (-not $javaStale) { $javaStale = (Get-Item $javaSrc).LastWriteTimeUtc -gt (Get-Item $dexFile).LastWriteTimeUtc }
+if ($RebuildNative -or $javaStale) {
     Remove-Item -Recurse -Force $javaOut, $dexOut -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $javaOut, $dexOut | Out-Null
     Write-Host "Compiling GlintActivity.java..."
@@ -111,16 +117,17 @@ if ($RebuildNative -or -not (Test-Path (Join-Path $dexOut "classes.dex"))) {
 }
 
 # --- 3. Native library through ndk-build ------------------------------------
+# Always run: ndk-build is incremental. Skipping it whenever a libglint.so
+# existed packaged the old library after every source change.
 $so = Join-Path $proj "libs\arm64-v8a\libglint.so"
 $ndkBuild = Join-Path $ndk "ndk-build.cmd"
-if ($RebuildNative -or -not (Test-Path $so)) {
-    Write-Host "Building libglint.so (ndk-build)..."
-    & $ndkBuild NDK_PROJECT_PATH=$proj APP_BUILD_SCRIPT="$proj\jni\Android.mk" `
-        NDK_APPLICATION_MK="$proj\jni\Application.mk" NDK_OUT="$proj\obj" NDK_LIBS_OUT="$proj\libs"
-    if ($LASTEXITCODE -ne 0) { Fail "ndk-build failed" }
-} else {
-    Write-Host "libglint.so: up to date (-RebuildNative to rebuild)"
-}
+$force = @()
+if ($RebuildNative) { $force = @("-B") }
+Write-Host "Building libglint.so (ndk-build)..."
+& $ndkBuild @force NDK_PROJECT_PATH=$proj APP_BUILD_SCRIPT="$proj\jni\Android.mk" `
+    NDK_APPLICATION_MK="$proj\jni\Application.mk" NDK_OUT="$proj\obj" NDK_LIBS_OUT="$proj\libs"
+if ($LASTEXITCODE -ne 0) { Fail "ndk-build failed" }
+if (-not (Test-Path $so)) { Fail "ndk-build did not produce $so" }
 
 # --- 4. APK: link, add dex + .so, align, sign -------------------------------
 $build = Join-Path $appDir "build\android"
