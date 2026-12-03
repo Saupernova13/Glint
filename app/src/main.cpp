@@ -6319,6 +6319,7 @@ static int g_android_fb_h = 0;
 static bool g_android_size_logged = false;
 static bool g_android_back_consumed = false;
 static float g_android_pinch_span = 0.0f;
+static int32_t g_android_finger = -1;   // pointer id of the finger that moves the ImGui pointer
 static std::chrono::steady_clock::time_point g_android_last_frame{};
 static glint::AppSettings g_android_saved;   // what is on disk
 static double g_android_dirty_since = -1.0;
@@ -6588,10 +6589,19 @@ static int32_t android_input_event(struct android_app* state, AInputEvent* event
 
     ImGuiIO& io = ImGui::GetIO();
     io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-    int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    int32_t raw_action = AMotionEvent_getAction(event);
+    int32_t action = raw_action & AMOTION_EVENT_ACTION_MASK;
     size_t count = AMotionEvent_getPointerCount(event);
+    // The pointer follows one finger, found by its id: Android renumbers the
+    // fingers' indices when one lifts, so index 0 is not always the same finger.
+    auto finger_index = [&]() -> int32_t {
+        for (size_t i = 0; i < count; i++)
+            if (AMotionEvent_getPointerId(event, i) == g_android_finger) return (int32_t)i;
+        return -1;
+    };
     switch (action) {
     case AMOTION_EVENT_ACTION_DOWN:
+        g_android_finger = AMotionEvent_getPointerId(event, 0);
         io.AddMousePosEvent(AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0));
         io.AddMouseButtonEvent(0, true);
         g_android_pinch_span = 0.0f;
@@ -6600,8 +6610,9 @@ static int32_t android_input_event(struct android_app* state, AInputEvent* event
         if (count >= 2) io.AddMouseButtonEvent(1, true);
         g_android_pinch_span = 0.0f;
         break;
-    case AMOTION_EVENT_ACTION_MOVE:
-        io.AddMousePosEvent(AMotionEvent_getX(event, 0), AMotionEvent_getY(event, 0));
+    case AMOTION_EVENT_ACTION_MOVE: {
+        int32_t i = finger_index();
+        if (i >= 0) io.AddMousePosEvent(AMotionEvent_getX(event, (size_t)i), AMotionEvent_getY(event, (size_t)i));
         if (count >= 2) {
             float dx = AMotionEvent_getX(event, 1) - AMotionEvent_getX(event, 0);
             float dy = AMotionEvent_getY(event, 1) - AMotionEvent_getY(event, 0);
@@ -6611,15 +6622,30 @@ static int32_t android_input_event(struct android_app* state, AInputEvent* event
             g_android_pinch_span = span;
         }
         break;
-    case AMOTION_EVENT_ACTION_POINTER_UP:
-        io.AddMouseButtonEvent(1, false);   // back to one finger
+    }
+    case AMOTION_EVENT_ACTION_POINTER_UP: {
+        // `count` still includes the finger that is lifting.
+        size_t lifted = (size_t)((raw_action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                                 AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+        if (count <= 2) io.AddMouseButtonEvent(1, false);   // back to one finger
+        if (AMotionEvent_getPointerId(event, lifted) == g_android_finger) {
+            // The finger holding the pointer lifted while others stay: one of
+            // them takes the pointer over, still pressed, so the press ends
+            // where the gesture ends. Releasing here would click whatever the
+            // lifted finger was on, and a pinch to scroll often starts on one.
+            size_t next = lifted == 0 ? 1 : 0;
+            g_android_finger = AMotionEvent_getPointerId(event, next);
+            io.AddMousePosEvent(AMotionEvent_getX(event, next), AMotionEvent_getY(event, next));
+        }
         g_android_pinch_span = 0.0f;
         break;
+    }
     case AMOTION_EVENT_ACTION_UP:
     case AMOTION_EVENT_ACTION_CANCEL:
         io.AddMouseButtonEvent(0, false);
         io.AddMouseButtonEvent(1, false);
         io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);   // after the release, which still lands on the control
+        g_android_finger = -1;
         g_android_pinch_span = 0.0f;
         break;
     default:
@@ -6768,6 +6794,7 @@ extern "C" void android_main(struct android_app* state)
     g_android_resume = false;
     g_android_back_consumed = false;
     g_android_pinch_span = 0.0f;
+    g_android_finger = -1;
     g_SwapChainRebuild = false;
 
     state->onAppCmd = android_handle_cmd;
