@@ -134,6 +134,7 @@ struct AudioPlayer::Impl {
     SDL_AudioDeviceID dev = 0;
 #else
     AAudioStream* dev = nullptr;
+    size_t callback_chunk = 512;            // most frames per fill(): what scratch is sized for
 #endif
     std::string url;
     int rate = 48000;
@@ -219,7 +220,18 @@ struct AudioPlayer::Impl {
 #else
     static aaudio_data_callback_result_t data_callback(AAudioStream*, void* user, void* audio, int32_t frames)
     {
-        ((Impl*)user)->fill((float*)audio, (size_t)frames);
+        // AAudio may ask for more than one burst at a time, and fill() copies
+        // into scratch, which holds one burst (at the fastest resampling
+        // ratio): hand it the request a burst at a time.
+        Impl* d = (Impl*)user;
+        float* out = (float*)audio;
+        size_t left = frames > 0 ? (size_t)frames : 0;
+        while (left > 0) {
+            size_t n = std::min(left, d->callback_chunk);
+            d->fill(out, n);
+            out += n * 2;
+            left -= n;
+        }
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
@@ -674,9 +686,11 @@ bool AudioPlayer::start_session(const std::string& url, const StreamConfig& conf
         }
     }
     // ~10.7 ms like the desktop build: two bursts, which is also the minimum
-    // in AAudio's low-latency path.
+    // in AAudio's low-latency path. Scratch (below) is sized for one burst per
+    // fill(), and the callback never hands fill() more.
     int32_t burst = AAudioStream_getFramesPerBurst(d.dev);
     d.device_frames = burst > 0 ? burst : 512;
+    d.callback_chunk = (size_t)d.device_frames;
     AAudioStream_setBufferSizeInFrames(d.dev, d.device_frames * 2);
     std::string name = "AAudio (low latency)";
 #endif
