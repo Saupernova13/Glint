@@ -41,12 +41,18 @@ std::mutex g_text_m;
 bool g_text_open = false;       // a dialog is showing
 bool g_text_ready = false;      // an answer is waiting for take_text_result
 std::string g_text;
-ALooper* g_looper = nullptr;
+ALooper* g_looper = nullptr;   // under g_text_m
 }  // namespace
 
 void set_looper(ALooper* looper)
 {
+    // A new activity (or none): a dialog left open by the last one will never
+    // answer this one, so it no longer blocks the next request.
+    std::lock_guard<std::mutex> lock(g_text_m);
     g_looper = looper;
+    g_text_open = false;
+    g_text_ready = false;
+    g_text.clear();
 }
 
 bool request_text(ANativeActivity* activity, const char* title, const std::string& current)
@@ -120,6 +126,6 @@ Java_za_co_raavivi_glint_GlintActivity_nativeTextResult(JNIEnv* env, jclass, jst
             }
             g_text_ready = true;
         }
+        if (g_looper) ALooper_wake(g_looper);   // under the lock: set_looper(nullptr) may run on exit
     }
-    if (g_looper) ALooper_wake(g_looper);
 }
