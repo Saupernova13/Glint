@@ -20,7 +20,7 @@ stated reason. This port lives on a branch in a local fork.
 | H.264 decode | FFmpeg + D3D11VA | MediaCodec (`AMediaCodec`), hardware by default, `c2.android.avc.decoder` as the CPU fallback |
 | Colour conversion | Vulkan compute shader | same shader, same code |
 | Sound | SDL2 | AAudio (low-latency shared stream) |
-| Window and input | GLFW + mouse | native_app_glue + touch (first finger = click, second = pan, pinch = wheel) |
+| Window and input | GLFW + mouse | native_app_glue + touch (first finger = click, second = pan, pinch = wheel); Back closes Settings, hides the controls while streaming, otherwise leaves |
 | Settings, log | `%LOCALAPPDATA%\Glint` | app-private `files/Glint` (same conf format) |
 
 No FFmpeg on Android: the payload sends raw PCM audio and the video decoder is
@@ -38,10 +38,16 @@ powershell -File app/android/build_android.ps1
 
 The script builds curl for arm64 from the source pinned in
 `app/build_deps.sh` (downloaded to `app/deps/src/` on first use), compiles the
-native library with ndk-build, dexes `GlintActivity.java`, and produces
-`app/build/android/Glint-android.apk`, signed with a local debug key
-(`~/.android/debug.keystore`, created on first run). `-RebuildDeps` rebuilds
-curl, `-RebuildNative` forces the native library to rebuild.
+native library with ndk-build (every run; it rebuilds only what changed),
+dexes `GlintActivity.java` when it changed, compiles the launcher icon and
+theme in `res/`, and produces `app/build/android/Glint-android.apk`, signed
+with a local debug key (`~/.android/debug.keystore`, created on first run).
+`-RebuildDeps` rebuilds curl, `-RebuildNative` rebuilds all native code and
+the Java.
+
+The launcher icon is an adaptive icon (`res/mipmap-anydpi-v26`): the bolt from
+`tools/make_brand.py` as a vector, white on black like the desktop icon, with a
+monochrome layer for themed icons.
 
 The device needs Vulkan (any Adreno/Mali/PowerVR from the last several years)
 and Android 8.0 (API 26) or newer.
@@ -65,10 +71,15 @@ from a recording on the PC, and the tablet can connect to it over the LAN.
 ## Known limits (first release)
 
 - No recording, screenshots, gallery, viewer or picture enhancement.
-- MediaCodec output layouts (stride / slice-height / crop) follow the
-  documented contract; unusual vendor decoders may need a tweak. The log
+- MediaCodec output is read in byte-buffer mode, with the plane layout taken
+  from the `image-data` description the decoder publishes (the colour format,
+  stride and slice height only when there is none). The log
   (`files/Glint/glint.log`, pull with `adb shell run-as za.co.raavivi.glint
-  cat files/Glint/glint.log`) says what the decoder reported.
+  cat files/Glint/glint.log`) has the decoder's output format and the layout
+  used; a native crash leaves `files/Glint/crash.log`.
+- Touch has no drag-to-scroll: a long Settings page scrolls with a pinch.
+- The UI is scaled from the display density; on a phone in landscape the
+  Settings sheet can be taller than the screen.
 - Backgrounding the app stops the session (the console streams to one viewer
   at a time, so it does not keep a dead stream running); coming back to the
   app reconnects to the same console.
