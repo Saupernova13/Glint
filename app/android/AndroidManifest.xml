@@ -18,7 +18,9 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- NativeActivity reads this from the activity, not the application:
+                 outside the activity it falls back to libmain.so and dies at launch. -->
+            <meta-data android:name="android.app.lib_name" android:value="glint" />
         </activity>
-        <meta-data android:name="android.app.lib_name" android:value="glint" />
     </application>
 </manifest>
